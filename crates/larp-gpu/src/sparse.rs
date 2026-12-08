@@ -78,6 +78,9 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+/// Tighter idle window (`0.5 s`) used when VRAM usage meets or exceeds target so
+/// cold geometry chunks return quickly without thrashing hot active geometry.
+const IDLE_US_TIGHT: u64 = 500_000;
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -504,8 +507,13 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let idle_us = if crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target()) {
+            IDLE_US_TIGHT
+        } else {
+            IDLE_US
+        };
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_us > now {
                 break;
             }
             idle.pop_front();

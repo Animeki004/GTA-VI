@@ -72,9 +72,10 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+/// The size of a heap of the pools' (`16 MiB` keeps D3D12MA empty-block
+/// slack and single-allocation pinning small on 4 GiB GPUs while textures above
+/// it still get dedicated heaps cleanly).
+pub(crate) const BLOCK: u64 = 16 << 20;
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);

@@ -249,9 +249,20 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// smaller buffers are then found by the card's hashes too, and with that
 /// the first room's walls were drawn in every run.
 const CARD_LEAST: u64 = 1 << 20;
-/// The most bytes of copies in the card's memory (their "before" twins not
-/// counted: a copy shaders write takes its size twice).
+/// The most bytes of copies in the card's memory on normal cards (`>= 6 GiB`).
 const CARD_MOST: u64 = 1024 << 20;
+/// Cap on low-VRAM GPUs (`<= 4 GiB` budget): `mirrored` buffers already keep
+/// a `shared_buffer` host twin, so bounding duplicate VRAM mirrors preserves
+/// hot card-only allocations without overflowing WDDM's budget.
+const CARD_MOST_LOW_VRAM: u64 = 128 << 20;
+const LOW_VRAM_BUDGET_CUTOFF: u64 = 4096 << 20;
+
+fn card_most_for_budget(budget: Option<u64>) -> u64 {
+    match budget {
+        Some(b) if b > 0 && b <= LOW_VRAM_BUDGET_CUTOFF => CARD_MOST_LOW_VRAM,
+        _ => CARD_MOST,
+    }
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -289,7 +300,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_most_for_budget(crate::cardmem::figures().map(|f| f.budget)));
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -5238,5 +5249,14 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+
+    #[test]
+    fn card_most_caps_duplicate_mirrors_on_low_vram_budgets() {
+        assert_eq!(super::card_most_for_budget(Some(2900 << 20)), super::CARD_MOST_LOW_VRAM);
+        assert_eq!(super::card_most_for_budget(Some(4096 << 20)), super::CARD_MOST_LOW_VRAM);
+        assert_eq!(super::card_most_for_budget(Some(8192 << 20)), super::CARD_MOST);
+        assert_eq!(super::card_most_for_budget(None), super::CARD_MOST);
+        assert_eq!(super::card_most_for_budget(Some(0)), super::CARD_MOST);
     }
 }
