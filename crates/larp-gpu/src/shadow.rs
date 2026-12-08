@@ -128,9 +128,6 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
-    /// Whether an uploaded buffer object's copy was placed in PC shared
-    /// memory (`D3D12_MEMORY_POOL_L0`) instead of local card VRAM.
-    uploaded_pc: bool,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -1471,7 +1468,6 @@ pub(crate) fn taken_copies() -> [u64; 2] {
 /// many, and their buffers' bytes in the card's memory. Not among
 /// [`OWNED_LIVE`].
 static UPLOADED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static UPLOADED_PC_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Diagnostic snapshot of live copy classes:
 /// `[owned_live, uploaded_live, uploaded_pc, card_bytes, card_before_bytes]`.
@@ -1479,7 +1475,7 @@ pub(crate) fn diag_copy_stats() -> [u64; 5] {
     [
         OWNED_LIVE[1].load(Ordering::Relaxed),
         UPLOADED_LIVE[1].load(Ordering::Relaxed),
-        UPLOADED_PC_BYTES.load(Ordering::Relaxed),
+        0,
         CARD_BYTES[0].load(Ordering::Relaxed),
         CARD_BYTES[1].load(Ordering::Relaxed),
     ]
@@ -1504,12 +1500,8 @@ impl Drop for Shadow {
             MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
         }
         if self.uploaded.is_some() {
-            let aligned = self.len.next_multiple_of(1 << 16);
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(aligned, Ordering::Relaxed);
-            if self.uploaded_pc {
-                UPLOADED_PC_BYTES.fetch_sub(aligned, Ordering::Relaxed);
-            }
+            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
@@ -2001,7 +1993,6 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
-            uploaded_pc: false,
             readback: None,
             held: Default::default(),
             slab: None,
@@ -2230,17 +2221,7 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let host = host()?;
-        let (buffer, on_pc) = if host.card_ready() && crate::cardmem::may_place(size) {
-            if let Some(buf) = host.uav_buffer(crate::hostmem::Pool::Copies, size) {
-                (buf, false)
-            } else {
-                crate::cardmem::unplace(size);
-                (host.shared_buffer(crate::hostmem::Pool::Copies, size)?.0, true)
-            }
-        } else {
-            (host.shared_buffer(crate::hostmem::Pool::Copies, size)?.0, true)
-        };
+        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2248,12 +2229,8 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
-        shadow.uploaded_pc = on_pc;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
-        if on_pc {
-            UPLOADED_PC_BYTES.fetch_add(size, Ordering::Relaxed);
-        }
         Some(shadow)
     }
 
