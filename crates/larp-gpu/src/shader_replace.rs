@@ -164,6 +164,8 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// Non-RT build with RayQuery stubbed cleanly for GPUs below DXR Tier 1.1.
+    no_rt: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -215,7 +217,7 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152", "no-rt", "no-rt/heap-2097152"] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -523,6 +525,22 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
+        if let Some(mut no_rt) = load_variant(&dir.join("no-rt").join(&fname), file, "no-rt", refused) {
+            // Non-RT variants compile without RaytracingAccelerationStructure or RTAS views.
+            no_rt.views.clear();
+            no_rt.heap = false;
+            if let Some(mut wide) = load_variant(
+                &dir.join("no-rt").join("heap-2097152").join(&fname),
+                file,
+                "no-rt wide",
+                refused,
+            ) {
+                wide.views.clear();
+                wide.heap = false;
+                no_rt.wide = Some(Box::new(wide));
+            }
+            file.no_rt = Some(Box::new(no_rt));
+        }
     }
 }
 
@@ -736,6 +754,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        no_rt: None,
     };
     Ok(((hash, stage), file))
 }
@@ -938,6 +957,49 @@ fn nvidia_shadow_policy(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
+    if larp_shader::emit::no_rt_shaders()
+        && let Some(no_rt_variant) = base.no_rt.as_deref().and_then(pick_heap_variant)
+    {
+        let file = no_rt_variant;
+        let with = host.clone();
+        let undeclared = file.bindings.iter().find_map(|b| {
+            let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
+            (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
+        });
+        if let Some(b) = undeclared {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(
+                hash,
+                stage,
+                file = %file.path.display(),
+                "no-rt shader replacement refused: it binds {b}, which the host does not declare ({}); the translation is used",
+                interface(&with)
+            );
+            return None;
+        }
+        *host = with;
+        host.dxil = file.bytes.clone();
+        host.half_views.clear();
+        host.half_accesses = 0;
+        host.slot_views = host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Table)
+            .map(|u| (u.slot, larp_shader::emit::EVERY_ENTRY))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        host.lds_meetings = [0; 2];
+        REPLACED.fetch_add(1, Relaxed);
+        tracing::info!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            size = file.bytes.len(),
+            "shader replaced (no-rt)"
+        );
+        return Some(&file.path);
+    }
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();

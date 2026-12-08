@@ -99,6 +99,92 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
+/// Compile options extra to `-O3`: optional include directory and `-DLARP_NO_RT`.
+struct CompileExtra<'a> {
+    include_dir: Option<&'a Path>,
+    no_rt: bool,
+}
+
+const NO_RT_SHIM: &str = r#"#ifndef LARP_NO_RT_SHIM
+#define LARP_NO_RT_SHIM
+struct LarpNoRtRayQuery {
+    void TraceRayInline(uint accel, uint flags, uint mask, RayDesc ray) {}
+    bool Proceed() { return false; }
+    void Abort() {}
+    void CommitNonOpaqueTriangleHit() {}
+    uint CandidateType() { return 0u; }
+    uint CommittedStatus() { return 0u; }
+    float CandidateTriangleRayT() { return 0.0f; }
+    float CommittedRayT() { return 0.0f; }
+    float2 CandidateTriangleBarycentrics() { return float2(0.0f, 0.0f); }
+    float2 CommittedTriangleBarycentrics() { return float2(0.0f, 0.0f); }
+    bool CandidateTriangleFrontFace() { return false; }
+    bool CommittedTriangleFrontFace() { return false; }
+    uint CandidateInstanceID() { return 0u; }
+    uint CommittedInstanceID() { return 0u; }
+    uint CandidateInstanceIndex() { return 0u; }
+    uint CommittedInstanceIndex() { return 0u; }
+    uint CandidateInstanceContributionToHitGroupIndex() { return 0u; }
+    uint CommittedInstanceContributionToHitGroupIndex() { return 0u; }
+    uint CandidateGeometryIndex() { return 0u; }
+    uint CommittedGeometryIndex() { return 0u; }
+    uint CandidatePrimitiveIndex() { return 0u; }
+    uint CommittedPrimitiveIndex() { return 0u; }
+    float3x4 CommittedObjectToWorld3x4() { return float3x4(1,0,0,0, 0,1,0,0, 0,0,1,0); }
+    float3x4 CandidateObjectToWorld3x4() { return float3x4(1,0,0,0, 0,1,0,0, 0,0,1,0); }
+    float3 WorldRayOrigin() { return float3(0.0f, 0.0f, 0.0f); }
+    float3 WorldRayDirection() { return float3(0.0f, 0.0f, 0.0f); }
+    float RayTMin() { return 0.0f; }
+    uint RayFlags() { return 0u; }
+};
+#endif
+"#;
+
+/// Rewrites ray-tracing HLSL declarations/RayQuery usages to clean no-op stubs when needed.
+fn strip_rt_hlsl(source: &str) -> Option<String> {
+    if !source.contains("RaytracingAccelerationStructure") && !source.contains("RayQuery") {
+        return None;
+    }
+    let mut out = String::with_capacity(source.len() + NO_RT_SHIM.len() + 64);
+    out.push_str(NO_RT_SHIM);
+    for line in source.lines() {
+        let t = line.trim();
+        let clean = t.strip_prefix("uniform ").unwrap_or(t).trim_start();
+        if let Some(rest) = clean.strip_prefix("RaytracingAccelerationStructure")
+            && rest.chars().next().is_some_and(char::is_whitespace)
+        {
+            if let Some(ident) = rest.split_whitespace().next() {
+                let ident = ident.trim_end_matches(';');
+                if t.contains(": register(") {
+                    out.push_str(&format!("static const uint {ident} = 0u;\n"));
+                    continue;
+                }
+                if t.contains("ResourceDescriptorHeap[") {
+                    out.push_str(&format!("uint {ident} = 0u;\n"));
+                    continue;
+                }
+            }
+        }
+        // Replace RayQuery<...> and any remaining RaytracingAccelerationStructure parameter types.
+        let mut s = line.replace("RaytracingAccelerationStructure", "uint");
+        while let Some(pos) = s.find("RayQuery") {
+            let after = &s[pos + "RayQuery".len()..];
+            let trimmed = after.trim_start();
+            if let Some(open) = trimmed.strip_prefix('<')
+                && let Some(close) = open.find('>')
+            {
+                let end = s.len() - open.len() + close + 1;
+                s.replace_range(pos..end, "LarpNoRtRayQuery");
+            } else {
+                break;
+            }
+        }
+        out.push_str(&s);
+        out.push('\n');
+    }
+    Some(out)
+}
+
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
 fn compile(
@@ -108,6 +194,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
+    extra: CompileExtra<'_>,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -116,6 +203,12 @@ fn compile(
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
+    }
+    if extra.no_rt {
+        command.arg("-DLARP_NO_RT");
+    }
+    if let Some(inc) = extra.include_dir {
+        command.arg("-I").arg(inc);
     }
     let run = command
         .arg(from)
@@ -143,6 +236,7 @@ fn replacements() {
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
+    let nort_src_dir = repo.join("target").join("shader-replace-src-nort");
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
@@ -153,10 +247,11 @@ fn replacements() {
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    std::fs::create_dir_all(&nort_src_dir).unwrap_or_else(|e| panic!("{}: {e}", nort_src_dir.display()));
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -183,23 +278,39 @@ fn replacements() {
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        let variants: Vec<(PathBuf, Option<u32>, &str)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
+        let nort_hlsl = strip_rt_hlsl(&source).map(|rewritten| {
+            let p = nort_src_dir.join(format!("{name}.hlsl"));
+            let unchanged = std::fs::read_to_string(&p).is_ok_and(|cur| cur == rewritten);
+            if !unchanged {
+                std::fs::write(&p, rewritten).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            }
+            p
+        });
+        let variants: Vec<(PathBuf, Option<u32>, &str, Option<&PathBuf>)> = [
+            (out.clone(), uses_layout.then_some(1_000_000), "-O3", None),
         ]
         .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3")))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od")))
+        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", None)))
+        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", None)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od")
+            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", None)
+        }))
+        .chain(nort_hlsl.as_ref().map(|p| {
+            (out.join("no-rt"), uses_layout.then_some(1_000_000), "-O3", Some(p))
+        }))
+        .chain(nort_hlsl.as_ref().filter(|_| uses_layout).map(|p| {
+            (out.join("no-rt").join("heap-2097152"), Some(2_097_152), "-O3", Some(p))
         }))
         .collect();
-        for (dir, heap_size, opt_flag) in variants {
+        for (dir, heap_size, opt_flag, nort_path) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            let src_path = nort_path.unwrap_or(path);
+            let src_time = modified(src_path).max(from);
+            if modified(&to).is_some_and(|made| Some(made) >= src_time && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            jobs.push((src_path.to_path_buf(), to, profile, heap_size, opt_flag, nort_path.is_some()));
         }
     }
     if !jobs.is_empty() {
@@ -209,9 +320,10 @@ fn replacements() {
         const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
         let (serial_jobs, parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
             .into_iter()
-            .partition(|(from, _, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
-        for (from, to, profile, heap_size, opt_flag) in serial_jobs {
-            if let Err(e) = compile(&compiler, from, &to, profile, heap_size, opt_flag) {
+            .partition(|(from, _, _, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
+        for (from, to, profile, heap_size, opt_flag, no_rt) in serial_jobs {
+            let extra = CompileExtra { include_dir: no_rt.then_some(sources.as_path()), no_rt };
+            if let Err(e) = compile(&compiler, &from, &to, profile, heap_size, opt_flag, extra) {
                 failed.push(e);
             }
         }
@@ -224,10 +336,13 @@ fn replacements() {
                     scope.spawn(|| {
                         loop {
                             let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(from, ref to, profile, heap_size, opt_flag)) = parallel_jobs_list.get(index) else {
+                            let Some(&(ref from, ref to, profile, heap_size, opt_flag, no_rt)) =
+                                parallel_jobs_list.get(index)
+                            else {
                                 break;
                             };
-                            if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                            let extra = CompileExtra { include_dir: no_rt.then_some(sources.as_path()), no_rt };
+                            if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, extra) {
                                 compile_failed.lock().unwrap().push((index, e));
                             }
                         }

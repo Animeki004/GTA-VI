@@ -93,8 +93,8 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -425,14 +425,140 @@ const MIP_HANDLE: usize = 3;
 /// description. Placing a texture in a heap in the title's call took 3.5
 /// ms of a 20 ms stretch of the title's serial thread where many views
 /// were written (a kernel trace).
+const MAX_ALLOC_RETRIES: u32 = 4;
+const MAX_DEFERRED_LATES: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MakeState {
+    Idle,
+    Deferred { attempts: u32, next_frame: u64, epoch: u64 },
+    PermanentFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotMiss {
+    Deferred { attempt: u32, next_frame: u64 },
+    Cooldown,
+    Permanent,
+}
+
+/// Single-creator deferred initializer that separates temporary budget pressure
+/// from permanent allocation failure while preventing per-draw retry storms.
+struct DeferredSlot<T> {
+    made: OnceLock<T>,
+    state: Mutex<MakeState>,
+    permanent_fail: AtomicBool,
+}
+
+impl<T> DeferredSlot<T> {
+    fn new() -> Self {
+        Self {
+            made: OnceLock::new(),
+            state: Mutex::new(MakeState::Idle),
+            permanent_fail: AtomicBool::new(false),
+        }
+    }
+
+    fn get(&self) -> Option<&T> {
+        self.made.get()
+    }
+
+    fn take(&mut self) -> Option<T> {
+        self.made.take()
+    }
+
+    fn permanently_failed(&self) -> bool {
+        self.permanent_fail.load(Acquire)
+    }
+
+    fn is_deferred(&self) -> bool {
+        self.made.get().is_none()
+            && !self.permanent_fail.load(Acquire)
+            && matches!(*self.state.lock().unwrap_or_else(|e| e.into_inner()), MakeState::Deferred { .. })
+    }
+
+    fn can_retry(&self, now_frame: u64, now_epoch: u64) -> bool {
+        if self.made.get().is_some() || self.permanent_fail.load(Acquire) {
+            return false;
+        }
+        match *self.state.lock().unwrap_or_else(|e| e.into_inner()) {
+            MakeState::Idle => true,
+            MakeState::Deferred { attempts, next_frame, epoch } => {
+                attempts < MAX_ALLOC_RETRIES && (now_frame >= next_frame || now_epoch > epoch)
+            }
+            MakeState::PermanentFailed => false,
+        }
+    }
+
+    fn get_or_try_init<F>(
+        &self,
+        now_frame: u64,
+        now_epoch: u64,
+        mut try_create: F,
+    ) -> Result<(&T, u32), SlotMiss>
+    where
+        F: FnMut(u32) -> Result<T, crate::texheap::TextureAllocError>,
+    {
+        if let Some(val) = self.made.get() {
+            return Ok((val, 0));
+        }
+        if self.permanent_fail.load(Acquire) {
+            return Err(SlotMiss::Permanent);
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(val) = self.made.get() {
+            return Ok((val, 0));
+        }
+        let attempt = match *st {
+            MakeState::PermanentFailed => return Err(SlotMiss::Permanent),
+            MakeState::Deferred { attempts, next_frame, epoch } => {
+                if attempts >= MAX_ALLOC_RETRIES {
+                    *st = MakeState::PermanentFailed;
+                    self.permanent_fail.store(true, Release);
+                    return Err(SlotMiss::Permanent);
+                }
+                if now_frame < next_frame && now_epoch == epoch {
+                    return Err(SlotMiss::Cooldown);
+                }
+                attempts
+            }
+            MakeState::Idle => 0,
+        };
+        match try_create(attempt) {
+            Ok(val) => {
+                let _ = self.made.set(val);
+                *st = MakeState::Idle;
+                Ok((self.made.get().expect("DeferredSlot set"), attempt))
+            }
+            Err(crate::texheap::TextureAllocError::BudgetRefused) => {
+                let next_attempts = attempt + 1;
+                if next_attempts >= MAX_ALLOC_RETRIES {
+                    *st = MakeState::PermanentFailed;
+                    self.permanent_fail.store(true, Release);
+                    Err(SlotMiss::Permanent)
+                } else {
+                    let next_frame = now_frame.saturating_add(1u64 << attempt.min(5));
+                    *st = MakeState::Deferred { attempts: next_attempts, next_frame, epoch: now_epoch };
+                    Err(SlotMiss::Deferred { attempt: next_attempts, next_frame })
+                }
+            }
+            Err(crate::texheap::TextureAllocError::Permanent) => {
+                *st = MakeState::PermanentFailed;
+                self.permanent_fail.store(true, Release);
+                Err(SlotMiss::Permanent)
+            }
+        }
+    }
+}
+
 pub(crate) struct Hosted {
     /// The host's description of it.
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
     title: [u32; 14],
-    /// The texture and its bytes on the card, once made; `None` inside:
-    /// the host had no memory for it.
-    made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// The texture and its bytes on the card, once made; serialized single-creator
+    /// retries on temporary budget deferral vs permanent failure.
+    made: DeferredSlot<(ID3D12Resource, u64)>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -456,6 +582,9 @@ pub(crate) struct Hosted {
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
+    /// Required by a direct loaded-handle object creation call (`for_loaded`),
+    /// where refusing with `None` forces `E_OUTOFMEMORY` back to the title.
+    required: bool,
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
@@ -490,9 +619,17 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
+static ALLOC_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static ALLOC_RETRIED: AtomicU64 = AtomicU64::new(0);
+static ALLOC_RETRY_SUCCEEDED: AtomicU64 = AtomicU64::new(0);
+static ALLOC_COOLDOWN_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static ALLOC_PERMANENT_FAIL: AtomicU64 = AtomicU64::new(0);
+static DEFERRED_LOGGED: AtomicU64 = AtomicU64::new(0);
+static RECOVERED_LOGGED: AtomicU64 = AtomicU64::new(0);
+static DEFERRED_LATES: Mutex<VecDeque<Arc<Late>>> = Mutex::new(VecDeque::new());
 
 /// Who needed a registry texture first and so made it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Maker {
     /// The texture thread, before it reads the levels' bytes.
     Thread = 0,
@@ -512,7 +649,7 @@ impl Hosted {
         Some(Hosted {
             desc,
             title: shape.desc,
-            made: OnceLock::new(),
+            made: DeferredSlot::new(),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -520,6 +657,7 @@ impl Hosted {
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: SHADER_READ,
+            required: false,
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
@@ -538,6 +676,7 @@ impl Hosted {
     pub(crate) fn for_loaded(shape: &Shape) -> Option<Arc<Hosted>> {
         let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
         hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+        hosted.required = true;
         Some(Arc::new(hosted))
     }
 
@@ -568,62 +707,133 @@ impl Hosted {
         self.present.store(present, Relaxed);
     }
 
-    /// The texture, made now if none needed it before (`by`: who asks; one
-    /// that asks while another makes it waits for that one's). `None`:
-    /// the host had no memory for it, and has none at any later ask.
+    /// The texture, made now if none needed it before (`by`: who asks; concurrent
+    /// callers serialize on a single creator so duplicates are never made). Temporary
+    /// budget pressure enters bounded cooldown/recovery-epoch backoff instead of
+    /// permanently latching `None`, while permanent errors stop immediately.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.made
-            .get_or_init(|| {
-                let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-                let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
-                    NOT_MADE.fetch_add(1, Relaxed);
-                    return None;
-                };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
-                // What the footprints go by ([`footprints`]).
-                let d = &self.desc;
-                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                    tracing::error!(
-                        ?made,
-                        described = ?d,
-                        "texture events: a host texture was made with another description than the one its levels' \
-                         footprints were worked out from (said once; counted)"
+        let now_frame = crate::frame::current();
+        let now_epoch = crate::cardmem::recovery_epoch();
+        let drop_levels = crate::cardmem::texture_drop();
+        let mut logged_attempt = None;
+        let res = self.made.get_or_try_init(now_frame, now_epoch, |attempt| {
+            let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+            if attempt > 0 {
+                ALLOC_RETRIED.fetch_add(1, Relaxed);
+                logged_attempt = Some(attempt);
+            }
+            let host = crate::host::host().ok_or(crate::texheap::TextureAllocError::Permanent)?;
+            let texture = crate::resource::placed_host_texture_result_for(&self.title, !self.required)?;
+            // SAFETY: plain queries on a live resource and device.
+            let (made, bytes) = unsafe {
+                let made = texture.GetDesc();
+                (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+            };
+            // What the footprints go by ([`footprints`]).
+            let d = &self.desc;
+            let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+                != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+                || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+            if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+                tracing::error!(
+                    ?made,
+                    described = ?d,
+                    "texture events: a host texture was made with another description than the one its levels' \
+                     footprints were worked out from (said once; counted)"
+                );
+            }
+            ALIVE[0].fetch_add(1, Relaxed);
+            ALIVE[1].fetch_add(bytes, Relaxed);
+            let sized = &ALIVE_BY[size_class(bytes)];
+            sized[0].fetch_add(1, Relaxed);
+            sized[1].fetch_add(bytes, Relaxed);
+            MADE[self.kind].fetch_add(1, Relaxed);
+            MADE_BY[by as usize].fetch_add(1, Relaxed);
+            Ok((texture, bytes))
+        });
+        match res {
+            Ok(((texture, bytes), _)) => {
+                if let Some(attempt) = logged_attempt {
+                    ALLOC_RETRY_SUCCEEDED.fetch_add(1, Relaxed);
+                    if RECOVERED_LOGGED.fetch_add(1, Relaxed) < 24 {
+                        tracing::info!(
+                            width = self.desc.Width,
+                            height = self.desc.Height,
+                            mips = self.desc.MipLevels,
+                            format = self.desc.Format.0,
+                            bytes,
+                            attempt,
+                            coarser_mip_drop = drop_levels,
+                            ?by,
+                            "texture events: deferred texture recovered and created on retry"
+                        );
+                    }
+                }
+                Some(texture)
+            }
+            Err(SlotMiss::Deferred { attempt, next_frame }) => {
+                ALLOC_DEFERRED.fetch_add(1, Relaxed);
+                if DEFERRED_LOGGED.fetch_add(1, Relaxed) < 24 {
+                    tracing::info!(
+                        width = self.desc.Width,
+                        height = self.desc.Height,
+                        mips = self.desc.MipLevels,
+                        format = self.desc.Format.0,
+                        attempt,
+                        next_retry_frame = next_frame,
+                        coarser_mip_drop = drop_levels,
+                        ?by,
+                        "texture events: texture creation deferred under VRAM budget pressure"
                     );
                 }
-                ALIVE[0].fetch_add(1, Relaxed);
-                ALIVE[1].fetch_add(bytes, Relaxed);
-                let sized = &ALIVE_BY[size_class(bytes)];
-                sized[0].fetch_add(1, Relaxed);
-                sized[1].fetch_add(bytes, Relaxed);
-                MADE[self.kind].fetch_add(1, Relaxed);
-                MADE_BY[by as usize].fetch_add(1, Relaxed);
-                Some((texture, bytes))
-            })
-            .as_ref()
-            .map(|(texture, _)| texture)
+                None
+            }
+            Err(SlotMiss::Cooldown) => {
+                ALLOC_COOLDOWN_SKIPPED.fetch_add(1, Relaxed);
+                None
+            }
+            Err(SlotMiss::Permanent) => {
+                if ALLOC_PERMANENT_FAIL.fetch_add(1, Relaxed) < 16 {
+                    tracing::warn!(
+                        width = self.desc.Width,
+                        height = self.desc.Height,
+                        mips = self.desc.MipLevels,
+                        format = self.desc.Format.0,
+                        coarser_mip_drop = drop_levels,
+                        ?by,
+                        "texture events: texture allocation permanently failed"
+                    );
+                }
+                NOT_MADE.fetch_add(1, Relaxed);
+                None
+            }
+        }
     }
 
     /// The texture if it was made.
     pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
-        self.made.get()?.as_ref().map(|(texture, _)| texture)
+        self.made.get().map(|(texture, _)| texture)
     }
 
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
-        self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
+        self.made.get().map(|(_, bytes)| *bytes)
     }
 
-    /// The host had no memory for it (it never will).
+    /// Whether the host permanently failed to make it (`false` if merely
+    /// temporarily deferred under budget pressure).
     pub(crate) fn unmade(&self) -> bool {
-        matches!(self.made.get(), Some(None))
+        self.made.permanently_failed()
+    }
+
+    /// Whether creation is temporarily deferred pending budget recovery or cooldown.
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.made.is_deferred()
+    }
+
+    /// Whether this deferred texture is eligible for a retry now.
+    fn can_retry(&self, now_frame: u64, now_epoch: u64) -> bool {
+        self.made.can_retry(now_frame, now_epoch)
     }
 
     /// An entry of the registry holds it from now on.
@@ -665,13 +875,16 @@ impl Hosted {
 impl Drop for Hosted {
     fn drop(&mut self) {
         // (One that left before any needed it was never made.)
-        let Some(Some((texture, bytes))) = self.made.take() else { return };
+        let Some((texture, bytes)) = self.made.take() else { return };
         ALIVE[0].fetch_sub(1, Relaxed);
         ALIVE[1].fetch_sub(bytes, Relaxed);
         let by = &ALIVE_BY[size_class(bytes)];
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
+        if bytes > 0 {
+            crate::cardmem::note_recovery();
+        }
         // A running submission may still read it.
         crate::host::retire(texture);
     }
@@ -849,7 +1062,7 @@ impl Late {
 /// other reader (a drain then waits for it) or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
 /// texture thread leaves an upload over the upload bound to the drain.
-fn read_late(late: &Late, by_drain: bool) {
+fn read_late(late: &Arc<Late>, by_drain: bool) {
     {
         let mut state = late.state();
         while by_drain && matches!(*state, Bytes::Reading) {
@@ -863,6 +1076,42 @@ fn read_late(late: &Late, by_drain: bool) {
     let _zone = larp_tracy::zone!("texture events: detile");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
+    // Re-queue up to a bounded batch of deferred texture uploads whose retry
+    // cooldown or budget recovery epoch allows another attempt.
+    {
+        let now_frame = crate::frame::current();
+        let now_epoch = crate::cardmem::recovery_epoch();
+        let mut requeue = Vec::new();
+        {
+            let mut deferred = DEFERRED_LATES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut hold = VecDeque::new();
+            while let Some(late) = deferred.pop_front() {
+                if late.hosted.left.load(Relaxed) || late.hosted.made().is_some() || late.hosted.unmade() {
+                    continue;
+                }
+                if requeue.len() < 8 && late.hosted.can_retry(now_frame, now_epoch) {
+                    requeue.push(late);
+                } else {
+                    hold.push_back(late);
+                }
+            }
+            *deferred = hold;
+        }
+        if !requeue.is_empty() {
+            with_queue(|q| {
+                for late in requeue {
+                    {
+                        let mut state = late.state();
+                        if !matches!(*state, Bytes::Waiting | Bytes::Reading) {
+                            *state = Bytes::Waiting;
+                        }
+                    }
+                    late.hosted.queued.fetch_add(1, Relaxed);
+                    q.uploads.push(Pending { late, frame: now_frame });
+                }
+            });
+        }
+    }
     // No lock is held over the read: a release marks the upload and goes on.
     let settle = |to: Bytes| {
         let mut state = late.state();
@@ -874,24 +1123,42 @@ fn read_late(late: &Late, by_drain: bool) {
         late.settled.notify_all();
         kept
     };
+    let had_deferred = late.hosted.is_deferred();
     // The host texture, if no slot needed it yet: here, on the texture
-    // thread, for nearly every one. One the host has no memory for has no
-    // copy, and its entry leaves: its views read null.
+    // thread, for nearly every one. Temporary budget pressure defers the
+    // upload and keeps the entry live so recovery can retry; permanent failure
+    // removes it so views read null.
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
         if settle(Bytes::Read(None, 0)) {
-            add(REFUSED, 1);
-            let gone = with_registry(|r| {
-                let its = r.entries.get(&late.address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &late.hosted));
-                if its {
-                    r.unplace(late.address);
+            if late.hosted.is_deferred() {
+                let mut deferred = DEFERRED_LATES.lock().unwrap_or_else(|e| e.into_inner());
+                if !late.hosted.left.load(Relaxed)
+                    && !deferred.iter().any(|existing| Arc::ptr_eq(&existing.hosted, &late.hosted))
+                {
+                    if deferred.len() >= MAX_DEFERRED_LATES {
+                        deferred.pop_front();
+                    }
+                    deferred.push_back(late.clone());
                 }
-                its
-            });
-            if gone {
-                told(late.address);
+            } else {
+                add(REFUSED, 1);
+                let gone = with_registry(|r| {
+                    let its = r.entries.get(&late.address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &late.hosted));
+                    if its {
+                        r.unplace(late.address);
+                    }
+                    its
+                });
+                if gone {
+                    told(late.address);
+                }
             }
         }
         return;
+    }
+    if had_deferred {
+        // A deferred entry succeeded on retry: notify staged views at this address.
+        told(late.address);
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
     let memory = footprints.and_then(|f| {
@@ -1299,6 +1566,42 @@ pub(crate) fn placed(view: &View) {
     let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
+    // Re-queue up to a bounded batch of deferred texture uploads whose retry
+    // cooldown or budget recovery epoch allows another attempt.
+    {
+        let now_frame = crate::frame::current();
+        let now_epoch = crate::cardmem::recovery_epoch();
+        let mut requeue = Vec::new();
+        {
+            let mut deferred = DEFERRED_LATES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut hold = VecDeque::new();
+            while let Some(late) = deferred.pop_front() {
+                if late.hosted.left.load(Relaxed) || late.hosted.made().is_some() || late.hosted.unmade() {
+                    continue;
+                }
+                if requeue.len() < 8 && late.hosted.can_retry(now_frame, now_epoch) {
+                    requeue.push(late);
+                } else {
+                    hold.push_back(late);
+                }
+            }
+            *deferred = hold;
+        }
+        if !requeue.is_empty() {
+            with_queue(|q| {
+                for late in requeue {
+                    {
+                        let mut state = late.state();
+                        if !matches!(*state, Bytes::Waiting | Bytes::Reading) {
+                            *state = Bytes::Waiting;
+                        }
+                    }
+                    late.hosted.queued.fetch_add(1, Relaxed);
+                    q.uploads.push(Pending { late, frame: now_frame });
+                }
+            });
+        }
+    }
     let address = address(desc);
     // A mip slot's texture object before its first levels: no memory
     // (`tex_mip_slot_texture_create_unplaced` 0x14501F1A0 views GPU
@@ -3417,6 +3720,42 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
     let _zone = larp_tracy::zone!("texture events: video planes written back");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
+    // Re-queue up to a bounded batch of deferred texture uploads whose retry
+    // cooldown or budget recovery epoch allows another attempt.
+    {
+        let now_frame = crate::frame::current();
+        let now_epoch = crate::cardmem::recovery_epoch();
+        let mut requeue = Vec::new();
+        {
+            let mut deferred = DEFERRED_LATES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut hold = VecDeque::new();
+            while let Some(late) = deferred.pop_front() {
+                if late.hosted.left.load(Relaxed) || late.hosted.made().is_some() || late.hosted.unmade() {
+                    continue;
+                }
+                if requeue.len() < 8 && late.hosted.can_retry(now_frame, now_epoch) {
+                    requeue.push(late);
+                } else {
+                    hold.push_back(late);
+                }
+            }
+            *deferred = hold;
+        }
+        if !requeue.is_empty() {
+            with_queue(|q| {
+                for late in requeue {
+                    {
+                        let mut state = late.state();
+                        if !matches!(*state, Bytes::Waiting | Bytes::Reading) {
+                            *state = Bytes::Waiting;
+                        }
+                    }
+                    late.hosted.queued.fetch_add(1, Relaxed);
+                    q.uploads.push(Pending { late, frame: now_frame });
+                }
+            });
+        }
+    }
     add(VIDEO_WRITEBACKS, 1);
     if with_objects(|o| o.last_set.insert(player, set)) == Some(set) {
         add(VIDEO_SAME_SET, 1);
@@ -3630,6 +3969,42 @@ pub(crate) fn take() -> Option<Drained> {
     }
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
+    // Re-queue up to a bounded batch of deferred texture uploads whose retry
+    // cooldown or budget recovery epoch allows another attempt.
+    {
+        let now_frame = crate::frame::current();
+        let now_epoch = crate::cardmem::recovery_epoch();
+        let mut requeue = Vec::new();
+        {
+            let mut deferred = DEFERRED_LATES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut hold = VecDeque::new();
+            while let Some(late) = deferred.pop_front() {
+                if late.hosted.left.load(Relaxed) || late.hosted.made().is_some() || late.hosted.unmade() {
+                    continue;
+                }
+                if requeue.len() < 8 && late.hosted.can_retry(now_frame, now_epoch) {
+                    requeue.push(late);
+                } else {
+                    hold.push_back(late);
+                }
+            }
+            *deferred = hold;
+        }
+        if !requeue.is_empty() {
+            with_queue(|q| {
+                for late in requeue {
+                    {
+                        let mut state = late.state();
+                        if !matches!(*state, Bytes::Waiting | Bytes::Reading) {
+                            *state = Bytes::Waiting;
+                        }
+                    }
+                    late.hosted.queued.fetch_add(1, Relaxed);
+                    q.uploads.push(Pending { late, frame: now_frame });
+                }
+            });
+        }
+    }
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
@@ -4304,7 +4679,8 @@ pub(crate) fn report(frames: f64) {
          KiB/1/4 MiB/more: {by_size}), {waiting} uploads waiting ({mb_waiting:.1} MB); since \
          the start host textures made by new address/other levels/another texture/a mip handle {}, retired {}; made \
          by who needed them \
-         first, the texture thread/a drain/a bind or copy making a slot {}, the host had no memory for {}, made with \
+         first, the texture thread/a drain/a bind or copy making a slot {}, the host had no memory for {} \
+         (deferred {}, retried {}, retry_succeeded {}, cooldown_skipped {}, permanent_fail {}, mip_drop {}), made with \
          another description than their footprints' {} (expected 0)",
         per(RELEASES),
         per(UNMAPS),
@@ -4319,6 +4695,12 @@ pub(crate) fn report(frames: f64) {
         kinds(&RETIRED),
         three(&MADE_BY),
         NOT_MADE.load(Relaxed),
+        ALLOC_DEFERRED.load(Relaxed),
+        ALLOC_RETRIED.load(Relaxed),
+        ALLOC_RETRY_SUCCEEDED.load(Relaxed),
+        ALLOC_COOLDOWN_SKIPPED.load(Relaxed),
+        ALLOC_PERMANENT_FAIL.load(Relaxed),
+        crate::cardmem::texture_drop(),
         MADE_UNLIKE.load(Relaxed),
     );
     tracing::debug!(
@@ -4906,5 +5288,99 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    use std::sync::{Arc, Barrier};
+
+    use super::{DeferredSlot, SlotMiss};
+    use crate::texheap::TextureAllocError;
+
+    #[test]
+    fn deferred_texture_recovers_after_budget_pressure_lifts() {
+        let slot: DeferredSlot<u64> = DeferredSlot::new();
+        let pressure = AtomicBool::new(true);
+        let calls = AtomicUsize::new(0);
+
+        let mut try_make = |attempt: u32| -> Result<u64, TextureAllocError> {
+            calls.fetch_add(1, Relaxed);
+            if pressure.load(Relaxed) {
+                Err(TextureAllocError::BudgetRefused)
+            } else {
+                Ok(100 + u64::from(attempt))
+            }
+        };
+
+        // Frame 10, epoch 1: denied under pressure -> temporarily deferred, not permanently unmade.
+        let r1 = slot.get_or_try_init(10, 1, &mut try_make);
+        assert_eq!(r1, Err(SlotMiss::Deferred { attempt: 1, next_frame: 11 }));
+        assert!(slot.is_deferred());
+        assert!(!slot.permanently_failed());
+        assert_eq!(calls.load(Relaxed), 1);
+
+        // Same frame & same recovery epoch: skipped cleanly without hitting allocator every draw.
+        let r2 = slot.get_or_try_init(10, 1, &mut try_make);
+        assert_eq!(r2, Err(SlotMiss::Cooldown));
+        assert_eq!(calls.load(Relaxed), 1);
+
+        // Recovery epoch advances while budget recovers: wakes up and succeeds cleanly.
+        pressure.store(false, Relaxed);
+        let r3 = slot.get_or_try_init(10, 2, &mut try_make);
+        assert_eq!(r3, Ok((&101, 1)));
+        assert!(!slot.is_deferred());
+        assert!(!slot.permanently_failed());
+        assert_eq!(calls.load(Relaxed), 2);
+
+        // Subsequent reads hit the lock-free cached texture without re-invoking the creator.
+        assert_eq!(slot.get_or_try_init(11, 2, &mut try_make), Ok((&101, 0)));
+        assert_eq!(calls.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn permanent_failure_stops_immediately_without_retries() {
+        let slot: DeferredSlot<u64> = DeferredSlot::new();
+        let calls = AtomicUsize::new(0);
+        let mut fail = |_| -> Result<u64, TextureAllocError> {
+            calls.fetch_add(1, Relaxed);
+            Err(TextureAllocError::Permanent)
+        };
+        assert_eq!(slot.get_or_try_init(10, 1, &mut fail), Err(SlotMiss::Permanent));
+        assert!(slot.permanently_failed());
+        assert!(!slot.is_deferred());
+        // Cooldown/epoch advances never retry a permanent error.
+        assert_eq!(slot.get_or_try_init(100, 99, &mut fail), Err(SlotMiss::Permanent));
+        assert_eq!(calls.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn concurrent_callers_share_single_creator_without_duplicates() {
+        let slot = Arc::new(DeferredSlot::<usize>::new());
+        let creator_calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(12));
+        let handles: Vec<_> = (0..12)
+            .map(|i| {
+                let s = slot.clone();
+                let c = creator_calls.clone();
+                let b = barrier.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let (val, _) = s
+                        .get_or_try_init(42, 7, |_| {
+                            c.fetch_add(1, Relaxed);
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            Ok(7000 + i)
+                        })
+                        .expect("single creator succeeds");
+                    *val
+                })
+            })
+            .collect();
+
+        let results: Vec<usize> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(creator_calls.load(Relaxed), 1);
+        assert!(results.iter().all(|&v| v == results[0]));
     }
 }

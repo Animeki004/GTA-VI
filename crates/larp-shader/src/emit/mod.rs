@@ -124,6 +124,19 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{host_uses_wave32, set_host_max_wave};
+
+static NO_RT_SHADERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enables or disables non-RT RayQuery stubbing for GPUs below DXR Tier 1.1.
+pub fn set_no_rt_shaders(on: bool) {
+    NO_RT_SHADERS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether translated shaders should emit clean no-RT misses instead of DXR RayQuery opcodes.
+pub fn no_rt_shaders() -> bool {
+    NO_RT_SHADERS.load(std::sync::atomic::Ordering::Relaxed)
+        || std::env::var_os("LARP_NO_RT_SHADERS").is_some_and(|v| v != "0")
+}
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,

@@ -1561,7 +1561,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, false) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -2199,6 +2199,7 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
+    optional: bool,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
@@ -2249,7 +2250,7 @@ fn host_texture(
     let Some(title) = title else {
         let _zone = larp_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-        let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        let texture = crate::texheap::texture(host, (&raw const d).cast(), state, optional)?;
         name(&texture, false);
         crate::host::note_texture(what, &texture);
         return Some((texture, Box::default()));
@@ -3013,13 +3014,28 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
     Some(unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() })
 }
 
-/// A host texture for a texture the title placed in memory, with the
-/// resource description `desc` (words), made in the copy destination state.
-pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+/// A host texture for a texture the title placed in memory, distinguishing
+/// temporary budget refusals from permanent creation errors.
+pub(crate) fn placed_host_texture_result_for(
+    desc: &[u32; 14],
+    optional: bool,
+) -> Result<windows::Win32::Graphics::Direct3D12::ID3D12Resource, crate::texheap::TextureAllocError> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES;
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    if d.dimension == BUFFER {
+        return Err(crate::texheap::TextureAllocError::Permanent);
+    }
+    let host = crate::host::host().ok_or(crate::texheap::TextureAllocError::Permanent)?;
+    let d = host_desc(&d);
+    let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(COPY_DEST)) as i32);
+    let texture = crate::texheap::try_texture(host, (&raw const d).cast(), state, optional)?;
+    crate::host::name(&texture, || {
+        format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
+    });
+    crate::host::note_texture("placed texture", &texture);
+    Ok(texture)
 }
 
 /// Textures the title placed in its own memory and views without a

@@ -1732,6 +1732,17 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Drops any retired objects whose GPU submission fences have already completed.
+pub(crate) fn reap_completed() {
+    if RETIRED_QUEUED.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let finished = FINISHED.load(Ordering::SeqCst);
+    if finished > 0 {
+        bury(finished);
+    }
+}
+
 /// For the memory line (`crate::shadow::memory_line`): the objects that
 /// wait for a submission to finish now ([`RETIRED`], [`RETIRED_RELEASE`],
 /// and any pre-[`STARTED`] [`SUBMIT_WINDOW`] items).
@@ -2574,15 +2585,21 @@ fn require_ray_queries(device: &ID3D12Device) {
     let wine = on_wine();
     match ray_queries(tier, larp_core::switch::on("LARP_ALLOW_NO_RT")) {
         RayQueries::Supported => {}
-        RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
+        RayQueries::Partial => {
+            larp_shader::emit::set_no_rt_shaders(true);
+            tracing::warn!("{}", ray_queries_partial(wine));
+        }
         RayQueries::Unknown => {
+            larp_shader::emit::set_no_rt_shaders(true);
             tracing::warn!("host device: the ray-tracing tier could not be read; host ray tracing stays off")
         }
-        RayQueries::AllowedWithout => tracing::warn!(
-            tier = %tier_text(tier.unwrap_or(0)),
-            "host device: no DXR, run anyway (LARP_ALLOW_NO_RT): host ray tracing is off and its work is \
-             dropped; expect stalls or a crash in 3D scenes"
-        ),
+        RayQueries::AllowedWithout => {
+            larp_shader::emit::set_no_rt_shaders(true);
+            tracing::warn!(
+                tier = %tier_text(tier.unwrap_or(0)),
+                "host device: no DXR, using non-RT shader fallbacks (LARP_ALLOW_NO_RT)"
+            );
+        }
         RayQueries::Refused => {
             // The log is the process' stderr, so this one line reaches both.
             tracing::error!("{}", ray_queries_refusal(tier.unwrap_or(0), wine));

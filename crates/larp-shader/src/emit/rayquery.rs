@@ -81,7 +81,11 @@ impl<'a> Lower<'a> {
             }
             Kind::Query => {
                 let guard = self.guard(b, i)?;
-                let q = self.ray_query(inst, s, site, guard)?;
+                let q = if crate::emit::no_rt_shaders() {
+                    Traced { hit: self.s.m.bool(false), t: Some(self.s.m.f32(0)) }
+                } else {
+                    self.ray_query(inst, s, site, guard)?
+                };
                 for &(reg, meaning) in site.outputs {
                     let v = self.output(inst, reg, meaning, q.hit, q.t)?;
                     self.write_placed(inst, Reg::V(reg), v, guard);
@@ -229,6 +233,11 @@ impl<'a> Lower<'a> {
     /// A site with a candidate body, at E: allocates its query and traces the ray in the
     /// lanes of the guard whose ray is valid; diagnostics builds count them.
     fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
+        if crate::emit::no_rt_shaders() {
+            let (fls, zero) = (self.s.m.bool(false), self.s.m.i32(0));
+            self.ray_queries.insert(s.site, OpenQuery { rq: zero, traced: fls, ray: [zero; 8] });
+            return Ok(());
+        }
         let guard = self.guard(b, i)?;
         let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
@@ -268,6 +277,11 @@ impl<'a> Lower<'a> {
     /// At the loop head: the proceed flag, 1 where the query has a candidate (in the lanes
     /// that traced), else 0, in every lane; diagnostics builds count the candidates.
     fn ray_proceed(&mut self, inst: &Inst, s: Synthetic) -> Result<(), Why> {
+        if crate::emit::no_rt_shaders() {
+            let zero = self.s.m.i32(0);
+            self.write_placed(inst, s.proceed(), zero, None);
+            return Ok(());
+        }
         let (rq, traced, _) = self.open_query(s)?;
         let (i1, i32t) = (self.s.t.i1, self.s.t.i32);
         let c = self.cur;
@@ -333,6 +347,20 @@ impl<'a> Lower<'a> {
     /// At P', under the guard: the candidate registers and the candidate's field registers.
     fn ray_candidate(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let body = site.body.as_ref().ok_or("a candidate at a site without a body")?;
+        if crate::emit::no_rt_shaders() {
+            let guard = self.guard(b, i)?;
+            let zero = self.s.m.i32(0);
+            for &(reg, meaning) in body.candidates {
+                if meaning == Meaning::CommittedTOrEntry {
+                    return Err("a candidate register the query cannot give");
+                }
+                self.write_placed(inst, Reg::V(reg), zero, guard);
+            }
+            for reg in s.candidate_fields() {
+                self.write_placed(inst, reg, zero, guard);
+            }
+            return Ok(());
+        }
         let (rq, _, _) = self.open_query(s)?;
         let (i1, f32t) = (self.s.t.i1, self.s.t.f32);
         let guard = self.guard(b, i)?;
@@ -377,6 +405,9 @@ impl<'a> Lower<'a> {
     /// At J: `CommitNonOpaqueTriangleHit` where the decision register holds the commit
     /// value, under J's guard; diagnostics builds count the commits.
     fn ray_commit(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
+        if crate::emit::no_rt_shaders() {
+            return Ok(());
+        }
         let body = site.body.as_ref().ok_or("a commit at a site without a body")?;
         let (rq, _, _) = self.open_query(s)?;
         let void = self.s.t.void;
@@ -409,6 +440,32 @@ impl<'a> Lower<'a> {
     /// committed hit, in lanes that traced; a miss elsewhere. Diagnostics builds count the
     /// hits and keep samples of them.
     fn ray_committed(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
+        if crate::emit::no_rt_shaders() {
+            let guard = self.guard(b, i)?;
+            let zero = self.s.m.i32(0);
+            let mut regs = Vec::new();
+            let mut vals = Vec::new();
+            for &(reg, meaning) in site.outputs {
+                let v = match meaning {
+                    Meaning::Hit | Meaning::Instance | Meaning::Zero => zero,
+                    Meaning::CommittedTOrEntry | Meaning::HitKind | Meaning::BaryI | Meaning::BaryJ => {
+                        let e = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
+                        self.i32_of(e)?
+                    }
+                    Meaning::T => return Err("an output the committed hit cannot give"),
+                };
+                regs.push(Reg::V(reg));
+                vals.push(v);
+            }
+            for reg in s.committed_fields() {
+                regs.push(reg);
+                vals.push(zero);
+            }
+            for (reg, v) in regs.into_iter().zip(vals) {
+                self.write_placed(inst, reg, v, guard);
+            }
+            return Ok(());
+        }
         let (rq, traced, ray) = self.open_query(s)?;
         let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
         let guard = self.guard(b, i)?;

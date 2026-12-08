@@ -46,12 +46,23 @@ use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
     fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
-    fn larp_d3d12ma_texture(
+    fn larp_d3d12ma_try_place(
         heaps: *mut c_void,
         device: *mut c_void,
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
-        grow: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+        how: *mut u32,
+        saved: *mut u64,
+        grow_cost: *mut u64,
+    ) -> HRESULT;
+    fn larp_d3d12ma_grow_texture(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+        state: i32,
+        past_target: i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
@@ -111,46 +122,14 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
 /// it.
-#[track_caller]
-pub(crate) fn texture(
-    host: &crate::host::Host,
-    desc: *const D3D12_RESOURCE_DESC,
-    state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
-    let allocator = allocator(host)?;
-    let mut texture = std::ptr::null_mut();
-    let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
-    // SAFETY: the allocator and the device are live; `desc` is a whole
-    // description the caller holds; the out pointers are ours.
-    let made = unsafe {
-        larp_d3d12ma_texture(
-            allocator.0,
-            host.device.as_raw(),
-            desc,
-            state.0,
-            grow.into(),
-            &mut texture,
-            &mut bytes,
-            &mut how,
-            &mut saved,
-        )
-    };
-    if made.is_err() || texture.is_null() {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::error!(
-                error = %windows::core::Error::from(made),
-                bytes,
-                "placed textures: a host texture could not be placed in a heap: none is made (said once)"
-            );
-        });
-        return None;
-    }
-    match how & 3 {
-        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
-        2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
-        _ => {}
+fn record_placed(bytes: u64, how: u32, saved: u64) {
+    if how & 3 == 1 {
+        crate::cardmem::add(crate::cardmem::PAST_TARGET, 1);
+    } else if how & 3 == 2 {
+        crate::cardmem::add(crate::cardmem::OWN_HEAP, 1);
+    } else if how & 3 == 3 {
+        crate::cardmem::add(crate::cardmem::PAST_TARGET, 1);
+        crate::cardmem::add(crate::cardmem::OWN_HEAP, 1);
     }
     crate::cardmem::add(crate::cardmem::PLACED, 1);
     if how & 4 != 0 {
@@ -158,8 +137,126 @@ pub(crate) fn texture(
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
     }
     crate::made::at("texture placed in a heap", bytes);
-    // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextureAllocError {
+    /// Denied temporarily by card memory target/headroom policy or D3D12 `E_OUTOFMEMORY`.
+    BudgetRefused,
+    /// Permanent creation or descriptor error (never succeeds on retry).
+    Permanent,
+}
+
+#[track_caller]
+pub(crate) fn try_texture(
+    host: &crate::host::Host,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    optional: bool,
+) -> Result<ID3D12Resource, TextureAllocError> {
+    let allocator = allocator(host).ok_or(TextureAllocError::Permanent)?;
+    let mut texture = std::ptr::null_mut();
+    let (mut bytes, mut how, mut saved, mut grow_cost) = (0u64, 0u32, 0u64, BLOCK);
+    let try_existing = |texture: &mut *mut c_void,
+                        bytes: &mut u64,
+                        how: &mut u32,
+                        saved: &mut u64,
+                        grow_cost: &mut u64| unsafe {
+        larp_d3d12ma_try_place(
+            allocator.0,
+            host.device.as_raw(),
+            desc,
+            state.0,
+            texture,
+            bytes,
+            how,
+            saved,
+            grow_cost,
+        )
+    };
+    if try_existing(&mut texture, &mut bytes, &mut how, &mut saved, &mut grow_cost).is_ok()
+        && !texture.is_null()
+    {
+        record_placed(bytes, how, saved);
+        return Ok(unsafe { ID3D12Resource::from_raw(texture.cast()) });
+    }
+    let cost = grow_cost.max(BLOCK);
+    let mut reservation = crate::cardmem::reserve_grow(cost, false);
+    if reservation.is_none() {
+        crate::host::reap_completed();
+        let reclaimed = crate::mips::reclaim_cold(cost);
+        if reclaimed > 0 {
+            crate::host::reap_completed();
+        }
+        if try_existing(&mut texture, &mut bytes, &mut how, &mut saved, &mut grow_cost).is_ok()
+            && !texture.is_null()
+        {
+            record_placed(bytes, how, saved);
+            return Ok(unsafe { ID3D12Resource::from_raw(texture.cast()) });
+        }
+        reservation = crate::cardmem::reserve_grow(cost, false);
+    }
+    let (guard, past_target) = match reservation {
+        Some(g) => (g, false),
+        None if optional => {
+            crate::cardmem::add(crate::cardmem::GROW_REFUSED, 1);
+            return Err(TextureAllocError::BudgetRefused);
+        }
+        None => (crate::cardmem::reserve_grow(cost, true).ok_or(TextureAllocError::BudgetRefused)?, true),
+    };
+    let heaps_before = bytes_raw(allocator.0);
+    // SAFETY: the allocator and the device are live; `desc` is a whole
+    // description the caller holds; the out pointers are ours.
+    let made = unsafe {
+        larp_d3d12ma_grow_texture(
+            allocator.0,
+            host.device.as_raw(),
+            desc,
+            state.0,
+            past_target.into(),
+            &mut texture,
+            &mut bytes,
+            &mut how,
+            &mut saved,
+        )
+    };
+    if made.is_err() || texture.is_null() {
+        drop(guard);
+        let budget_err = made == windows::Win32::Foundation::E_OUTOFMEMORY;
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::error!(
+                error = %windows::core::Error::from(made),
+                bytes,
+                budget_err,
+                "placed textures: a host texture could not be placed in a heap: none is made (said once)"
+            );
+        });
+        return Err(if budget_err { TextureAllocError::BudgetRefused } else { TextureAllocError::Permanent });
+    }
+    let heaps_after = bytes_raw(allocator.0);
+    let grown = heaps_after.saturating_sub(heaps_before);
+    guard.commit(if how & 2 != 0 { cost.max(grown) } else { grown });
+    record_placed(bytes, how, saved);
+    // SAFETY: a reference `CreatePlacedResource` gave us.
+    Ok(unsafe { ID3D12Resource::from_raw(texture.cast()) })
+}
+
+#[track_caller]
+pub(crate) fn texture(
+    host: &crate::host::Host,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    optional: bool,
+) -> Option<ID3D12Resource> {
+    try_texture(host, desc, state, optional).ok()
+}
+
+fn bytes_raw(allocator: *mut c_void) -> u64 {
+    let (mut heaps, mut taken) = (0u64, 0u64);
+    // SAFETY: `allocator` is live for the process lifetime once initialized.
+    unsafe { larp_d3d12ma_bytes(allocator, &mut heaps, &mut taken) };
+    heaps
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken

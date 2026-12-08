@@ -1628,6 +1628,7 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_BYTES_ATOMIC.store(self.kept_bytes, Relaxed);
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -1649,6 +1650,7 @@ impl Store {
             }
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_BYTES_ATOMIC.store(self.kept_bytes, Relaxed);
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
@@ -1672,6 +1674,7 @@ impl Store {
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
+        KEPT_BYTES_ATOMIC.store(self.kept_bytes, Relaxed);
         add(KEPT_ENTERED, 1);
         self.trim();
     }
@@ -1729,6 +1732,7 @@ impl Store {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        KEPT_BYTES_ATOMIC.store(self.kept_bytes, Relaxed);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
@@ -1785,10 +1789,38 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
 }
+static KEPT_BYTES_ATOMIC: AtomicU64 = AtomicU64::new(0);
+
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
+}
+
+/// Lock-free snapshot of reclaimable kept mip texture bytes.
+pub(crate) fn reclaimable_bytes() -> u64 {
+    KEPT_BYTES_ATOMIC.load(Relaxed)
+}
+
+/// Evicts cold kept mip textures (`users == 0`) least-recently-kept first
+/// until at least `needed` bytes have been released to [`crate::host::retire`].
+pub(crate) fn reclaim_cold(needed: u64) -> u64 {
+    if needed == 0 || KEPT_BYTES_ATOMIC.load(Relaxed) == 0 {
+        return 0;
+    }
+    let frame = crate::frame::current();
+    let freed = with_mips(|m| {
+        let mut freed = 0u64;
+        while freed < needed {
+            let Some(bytes) = m.store.drop_oldest(frame) else { break };
+            freed += bytes;
+        }
+        freed
+    });
+    if freed > 0 {
+        crate::cardmem::note_recovery();
+    }
+    freed
 }
 
 /// The store's look at the card's memory once a submission

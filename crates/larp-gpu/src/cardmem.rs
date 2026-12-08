@@ -149,6 +149,219 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
 
+/// Additional configurable headroom kept free under [`Figures::target`] on
+/// low-VRAM GPUs (in bytes). Default: 128 MiB when budget <= 4 GiB, 0 on
+/// larger GPUs. Override with `LARP_VRAM_HEADROOM_MB=<n>`.
+const DEFAULT_LOW_VRAM_HEADROOM: u64 = 128 << 20;
+const LOW_VRAM_BUDGET_CUTOFF: u64 = 4096 << 20;
+
+fn parse_headroom_mb(value: Option<&str>) -> Option<u64> {
+    let mb: u64 = value?.trim().parse().ok()?;
+    Some(mb.min(1 << 20) << 20)
+}
+
+fn headroom_override() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let h = parse_headroom_mb(std::env::var("LARP_VRAM_HEADROOM_MB").ok().as_deref());
+        if let Some(bytes) = h {
+            tracing::info!(mb = bytes >> 20, "card memory headroom override (LARP_VRAM_HEADROOM_MB)");
+        }
+        h
+    })
+}
+
+fn headroom_for(figures: Figures) -> u64 {
+    headroom_for_with(figures.budget, figures.system, headroom_override())
+}
+
+fn headroom_for_with(budget: u64, system: u64, override_bytes: Option<u64>) -> u64 {
+    if let Some(bytes) = override_bytes {
+        return bytes;
+    }
+    if budget > 0 && budget <= LOW_VRAM_BUDGET_CUTOFF && system.saturating_sub(budget) < DEFAULT_LOW_VRAM_HEADROOM {
+        DEFAULT_LOW_VRAM_HEADROOM
+    } else {
+        0
+    }
+}
+
+/// The card's room under the target at the last look, with the count of
+/// looks it is from, in one word ([`room`]): the count in the high 32 bits,
+/// the room in the low 32 in [`ROOM_UNIT`]s, [`NO_FIGURES`] where the system
+/// reports none. One word, so a reader never pairs one look's count with
+/// another look's room. Before a look: count 0, no figures.
+static ROOM_LOOK: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
+/// Monotonic counter bumped whenever VRAM headroom recovers (larger DXGI look,
+/// mip reclamation, texture retirement, or unplaced buffer release).
+static RECOVERY_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// The room's unit in [`ROOM_LOOK`]: the pager's own (64 KiB). Rounded down
+/// so never past what the look gave.
+const ROOM_UNIT: u64 = 64 << 10;
+const NO_FIGURES: u32 = u32::MAX;
+
+pub(crate) fn recovery_epoch() -> u64 {
+    RECOVERY_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn note_recovery() {
+    RECOVERY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+fn publish_room(word: &AtomicU64, room: Option<u64>) {
+    let units = room.map_or(NO_FIGURES, |r| (r / ROOM_UNIT).min(u64::from(NO_FIGURES - 1)) as u32);
+    let _ = word.fetch_update(std::sync::atomic::Ordering::Release, Relaxed, |w| {
+        Some(((w >> 32).wrapping_add(1) & 0xFFFF_FFFF) << 32 | u64::from(units))
+    });
+}
+
+fn read_room(word: &AtomicU64) -> (u64, Option<u64>) {
+    let w = word.load(std::sync::atomic::Ordering::Acquire);
+    let units = w as u32;
+    (w >> 32, (units != NO_FIGURES).then(|| u64::from(units) * ROOM_UNIT))
+}
+
+/// The card's room under the target as of the last look ([`ROOM_LOOK`]),
+/// `None` where the system reports no figures, with the count of looks it
+/// is from: without a look, for a caller under a lock of the title's, which
+/// a look must not be taken under (`crate::pager`'s loan).
+pub(crate) fn room() -> (u64, Option<u64>) {
+    read_room(&ROOM_LOOK)
+}
+
+/// A look at the card that gave `room` (`None`: no figures), for tests.
+#[cfg(test)]
+pub(crate) fn set_room(room: Option<u64>) {
+    publish_room(&ROOM_LOOK, room);
+}
+
+#[derive(Clone, Copy, Default)]
+struct BudgetLedger {
+    epoch: u64,
+    figures: Option<Figures>,
+    headroom: u64,
+    committed_grow: u64,
+    placed_since: u64,
+    in_flight_grow: u64,
+}
+
+impl BudgetLedger {
+    fn refresh(&mut self, figures: Option<Figures>) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.figures = figures;
+        self.headroom = figures.map_or(0, headroom_for);
+        self.committed_grow = 0;
+        self.placed_since = 0;
+    }
+
+    fn effective_target(&self) -> Option<u64> {
+        self.figures.map(|f| f.target().saturating_sub(self.headroom))
+    }
+
+    fn projected_used(&self) -> u64 {
+        let Some(f) = self.figures else { return 0 };
+        f.used
+            .saturating_add(self.committed_grow)
+            .saturating_add(self.placed_since)
+            .saturating_add(self.in_flight_grow)
+    }
+
+    fn remaining_room(&self) -> Option<u64> {
+        self.effective_target().map(|t| t.saturating_sub(self.projected_used()))
+    }
+
+    fn try_reserve_grow(&mut self, bytes: u64, required: bool) -> Option<u64> {
+        if let Some(avail) = self.remaining_room()
+            && !required
+        {
+            if bytes > avail {
+                return None;
+            }
+            // Under low-VRAM pressure (< 256 MiB free on <= 4 GiB cards), prevent a single
+            // oversized dedicated (> 64 MiB) optional texture from consuming over half of
+            // remaining headroom needed by foreground geometry and smaller mips.
+            if self.figures.is_some_and(|f| f.budget <= LOW_VRAM_BUDGET_CUTOFF)
+                && bytes > (64 << 20)
+                && avail < (256 << 20)
+                && bytes > avail / 2
+            {
+                return None;
+            }
+        }
+        self.in_flight_grow = self.in_flight_grow.saturating_add(bytes);
+        Some(self.epoch)
+    }
+
+    fn finish_grow(&mut self, epoch: u64, reserved: u64, committed: Option<u64>) {
+        self.in_flight_grow = self.in_flight_grow.saturating_sub(reserved);
+        if let Some(actual) = committed
+            && self.epoch == epoch
+        {
+            self.committed_grow = self.committed_grow.saturating_add(actual);
+        }
+    }
+
+    fn try_place(&mut self, bytes: u64) -> bool {
+        let Some(f) = self.figures else {
+            self.placed_since = self.placed_since.saturating_add(bytes);
+            return true;
+        };
+        let half_or_80 = if f.budget <= LOW_VRAM_BUDGET_CUTOFF { f.budget / 2 } else { f.budget / 10 * 8 };
+        let cap = f.target().saturating_sub(self.headroom).min(half_or_80);
+        if self.projected_used().saturating_add(bytes) <= cap {
+            self.placed_since = self.placed_since.saturating_add(bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn unplace(&mut self, bytes: u64) {
+        self.placed_since = self.placed_since.saturating_sub(bytes);
+    }
+}
+
+static LEDGER: Mutex<BudgetLedger> = Mutex::new(BudgetLedger {
+    epoch: 0,
+    figures: None,
+    headroom: 0,
+    committed_grow: 0,
+    placed_since: 0,
+    in_flight_grow: 0,
+});
+
+/// Shared reservation for an optional or required heap/dedicated allocation.
+/// Dropping without calling [`GrowReservation::commit`] rolls back the reservation.
+pub(crate) struct GrowReservation {
+    epoch: u64,
+    reserved: u64,
+    active: bool,
+}
+
+impl GrowReservation {
+    pub(crate) fn commit(mut self, actual_bytes: u64) {
+        self.active = false;
+        let mut ledger = LEDGER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        ledger.finish_grow(self.epoch, self.reserved, Some(actual_bytes));
+        if ledger.figures.is_some() {
+            publish_room(&ROOM_LOOK, ledger.remaining_room());
+        }
+    }
+}
+
+impl Drop for GrowReservation {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut ledger = LEDGER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        ledger.finish_grow(self.epoch, self.reserved, None);
+        if ledger.figures.is_some() {
+            publish_room(&ROOM_LOOK, ledger.remaining_room());
+        }
+    }
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
@@ -171,6 +384,18 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    let (prev_remaining, remaining) = {
+        let mut ledger = LEDGER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = ledger.remaining_room();
+        ledger.refresh(l.figures);
+        (prev, ledger.remaining_room())
+    };
+    if matches!((prev_remaining, remaining), (Some(p), Some(n)) if n > p)
+        || (prev_remaining.is_none() && remaining.is_some())
+    {
+        note_recovery();
+    }
+    publish_room(&ROOM_LOOK, remaining);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -206,9 +431,9 @@ pub fn ask_texture_drop(levels: u32) {
     }
 }
 
-/// The most levels [`ask_texture_drop`] takes: the bands are four, and the
-/// coarsest stays.
-const MOST_TEXTURE_DROP: u32 = 2;
+/// The most levels [`ask_texture_drop`] takes: the bands are four, and 3
+/// drops every band down to the coarsest (band 0) for 4 GB cards.
+const MOST_TEXTURE_DROP: u32 = 3;
 
 /// The levels below the title's choice; read at every band the title
 /// chooses.
@@ -233,10 +458,51 @@ pub fn texture_drop_status() -> String {
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
-pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+/// Reserves `bytes` of expected GPU allocation growth against the shared live
+/// DXGI budget and configured headroom policy. When `required` is true, allows
+/// allocation even when over target while recording it in the shared ledger so
+/// optional callers see reduced headroom.
+pub(crate) fn reserve_grow(bytes: u64, required: bool) -> Option<GrowReservation> {
+    let _ = look();
+    let mut ledger = LEDGER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let epoch = ledger.try_reserve_grow(bytes, required)?;
+    if ledger.figures.is_some() {
+        publish_room(&ROOM_LOOK, ledger.remaining_room());
+    }
+    Some(GrowReservation { epoch, reserved: bytes, active: true })
+}
+
+/// In-flight GPU allocations reserved by workers and not yet reflected in `Figures`.
+pub(crate) fn in_flight_bytes() -> u64 {
+    let ledger = LEDGER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    ledger.in_flight_grow.saturating_add(ledger.committed_grow).saturating_add(ledger.placed_since)
+}
+
+/// Whether `bytes` may be placed in the card's memory (`shadow` copy buffer / mapped window).
+pub(crate) fn may_place(bytes: u64) -> bool {
+    let _ = look();
+    let mut ledger = LEDGER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ok = ledger.try_place(bytes);
+    if ok {
+        PLACED_SINCE.fetch_add(bytes, Relaxed);
+        if ledger.figures.is_some() {
+            publish_room(&ROOM_LOOK, ledger.remaining_room());
+        }
+    }
+    ok
+}
+
+/// Rolls back a prior [`may_place`] reservation when creating the card buffer fails.
+pub(crate) fn unplace(bytes: u64) {
+    let mut ledger = LEDGER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    ledger.unplace(bytes);
+    let _ = PLACED_SINCE.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(bytes)));
+    if ledger.figures.is_some() {
+        publish_room(&ROOM_LOOK, ledger.remaining_room());
+    }
+    if bytes > 0 {
+        note_recovery();
+    }
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -245,14 +511,7 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
-pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
-}
+
 
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
@@ -300,7 +559,8 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+pub(crate) const GROW_REFUSED: usize = 9;
+const COUNTS: usize = 10;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -340,7 +600,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
-         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
+         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own, {} optional grows refused; of {} streamed textures \
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
@@ -353,8 +613,158 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         mb(c[KEPT_DROPPED_BYTES]),
         c[PAST_TARGET],
         c[OWN_HEAP],
+        c[GROW_REFUSED],
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Barrier};
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn a_look_is_read_with_its_own_room() {
+        let word = AtomicU64::new(NO_FIGURES as u64);
+        assert_eq!(read_room(&word), (0, None));
+        publish_room(&word, Some(300 * MIB));
+        assert_eq!(read_room(&word), (1, Some(300 * MIB)));
+        publish_room(&word, Some(MIB + 1));
+        assert_eq!(read_room(&word), (2, Some(MIB)));
+        publish_room(&word, None);
+        assert_eq!(read_room(&word), (3, None));
+        publish_room(&word, Some(u64::MAX));
+        assert_eq!(read_room(&word), (4, Some(u64::from(NO_FIGURES - 1) * ROOM_UNIT)));
+        word.store((0xFFFF_FFFF << 32) | u64::from(NO_FIGURES), Relaxed);
+        publish_room(&word, Some(ROOM_UNIT));
+        assert_eq!(read_room(&word), (0, Some(ROOM_UNIT)));
+    }
+
+    fn room_of(count: u64) -> u64 {
+        (count % 4093 + 1) * ROOM_UNIT
+    }
+
+    #[test]
+    fn a_reader_never_pairs_one_looks_count_with_anothers_room() {
+        static WORD: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let (mut reads, mut last) = (0u64, 0u64);
+                    while !DONE.load(Relaxed) {
+                        let (count, room) = read_room(&WORD);
+                        if count == 0 {
+                            assert_eq!(room, None);
+                        } else {
+                            assert_eq!(room, Some(room_of(count)));
+                        }
+                        assert!(count >= last);
+                        last = count;
+                        reads += 1;
+                    }
+                    reads
+                })
+            })
+            .collect();
+        for count in 1..=200_000 {
+            publish_room(&WORD, Some(room_of(count)));
+        }
+        DONE.store(true, Relaxed);
+        let reads: u64 = readers.into_iter().map(|r| r.join().unwrap()).sum();
+        assert!(reads > 0);
+        assert_eq!(read_room(&WORD), (200_000, Some(room_of(200_000))));
+    }
+
+    #[test]
+    fn headroom_policy_protects_4gb_gpus_and_honours_override() {
+        assert_eq!(headroom_for_with(3344 * MIB, 3344 * MIB, None), 128 * MIB);
+        // When `--card-budget 2900` already keeps >= 128 MiB below system (3344 MiB), no extra deduction.
+        assert_eq!(headroom_for_with(2900 * MIB, 3344 * MIB, None), 0);
+        assert_eq!(headroom_for_with(8192 * MIB, 8192 * MIB, None), 0);
+        assert_eq!(headroom_for_with(2900 * MIB, 3344 * MIB, Some(64 * MIB)), 64 * MIB);
+        assert_eq!(headroom_for_with(8192 * MIB, 8192 * MIB, Some(256 * MIB)), 256 * MIB);
+        assert_eq!(parse_headroom_mb(Some(" 192 ")), Some(192 * MIB));
+        assert_eq!(parse_headroom_mb(Some("bad")), None);
+    }
+
+    #[test]
+    fn budget_boundary_dedicated_guard_and_failure_rollback() {
+        let mut ledger = BudgetLedger::default();
+        // GTX 1650-like figures: budget 3344 MiB -> target 3088 MiB -> effective 2960 MiB.
+        ledger.figures = Some(Figures { budget: 3344 * MIB, system: 3344 * MIB, used: 2800 * MIB });
+        ledger.headroom = 128 * MIB;
+        assert_eq!(ledger.effective_target(), Some(2960 * MIB));
+        assert_eq!(ledger.remaining_room(), Some(160 * MIB));
+
+        // Optional dedicated > 64 MiB allocation larger than avail/2 (80 MiB) is rejected under pressure.
+        assert!(ledger.try_reserve_grow(96 * MIB, false).is_none());
+        assert_eq!(ledger.in_flight_grow, 0);
+
+        // Two pooled 64 MiB grows reserve atomically (128 MiB); a third (would hit 192 > 160) is refused.
+        let e1 = ledger.try_reserve_grow(64 * MIB, false).unwrap();
+        let e2 = ledger.try_reserve_grow(64 * MIB, false).unwrap();
+        assert!(ledger.try_reserve_grow(64 * MIB, false).is_none());
+        assert_eq!(ledger.remaining_room(), Some(32 * MIB));
+
+        // Failure on e2 rolls back its 64 MiB cleanly; commit on e1 transitions to committed_grow.
+        ledger.finish_grow(e2, 64 * MIB, None);
+        assert_eq!(ledger.in_flight_grow, 64 * MIB);
+        assert_eq!(ledger.remaining_room(), Some(96 * MIB));
+        ledger.finish_grow(e1, 64 * MIB, Some(64 * MIB));
+        assert_eq!(ledger.in_flight_grow, 0);
+        assert_eq!(ledger.committed_grow, 64 * MIB);
+        assert_eq!(ledger.remaining_room(), Some(96 * MIB));
+
+        // Exact boundary fit (96 MiB in 96 MiB room).
+        let e3 = ledger.try_reserve_grow(64 * MIB, false).unwrap();
+        assert_eq!(ledger.remaining_room(), Some(32 * MIB));
+        ledger.finish_grow(e3, 64 * MIB, Some(64 * MIB));
+
+        // Required allocation still succeeds when out of target, and updates committed usage for others.
+        let e_req = ledger.try_reserve_grow(64 * MIB, true).unwrap();
+        ledger.finish_grow(e_req, 64 * MIB, Some(64 * MIB));
+        assert_eq!(ledger.remaining_room(), Some(0));
+    }
+
+    #[test]
+    fn concurrent_workers_share_reservations_without_overshoot() {
+        let ledger = Arc::new(Mutex::new(BudgetLedger {
+            epoch: 1,
+            figures: Some(Figures { budget: 3344 * MIB, system: 3344 * MIB, used: 2832 * MIB }),
+            headroom: 128 * MIB, // effective target = 2960 -> 128 MiB free (exactly 2 x 64 MiB)
+            committed_grow: 0,
+            placed_since: 0,
+            in_flight_grow: 0,
+        }));
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let l = ledger.clone();
+                let b = barrier.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let epoch = l.lock().unwrap().try_reserve_grow(64 * MIB, false);
+                    if let Some(ep) = epoch {
+                        // Simulate worker allocation work: even workers succeed, odd workers fail & roll back.
+                        let ok = i % 2 == 0;
+                        l.lock().unwrap().finish_grow(ep, 64 * MIB, ok.then_some(64 * MIB));
+                        ok
+                    } else {
+                        false
+                    }
+                })
+            })
+            .collect();
+        let succeeded: usize = handles.into_iter().map(|h| h.join().unwrap()).filter(|&ok| ok).count();
+        assert!(succeeded <= 2);
+        let final_state = ledger.lock().unwrap();
+        assert_eq!(final_state.in_flight_grow, 0);
+        assert!(final_state.committed_grow <= 128 * MIB);
+    }
 }

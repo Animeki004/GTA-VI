@@ -119,7 +119,18 @@ pub struct Title {
     /// `g_mem_stream_category_budgets`: [`CATEGORIES`] budgets of eight
     /// bytes each.
     pub categories: usize,
+    /// `g_sys_pause_q`, the title's pause reasons (a byte), of which
+    /// [`STREAMING_PAUSE`] is held while waiting for streaming around a point.
+    pub pause: usize,
 }
+
+/// The bit of `g_sys_pause_q` held while the title waits for mission / point
+/// prestreaming to finish.
+pub const STREAMING_PAUSE: u8 = 1 << 1;
+
+/// Minimum headroom step added to a prestream pause loan to absorb subsequent
+/// hand-outs and title pool reservations up to the ceiling.
+const LOAN_STEP: u64 = 64 << 20;
 
 /// The title's streaming categories, each with a budget of its own.
 const CATEGORIES: usize = 10;
@@ -129,6 +140,26 @@ static TITLE: OnceLock<Title> = OnceLock::new();
 /// The pool budget the launch asked for, in bytes; 0 for the title's own
 /// ([`install`], [`lower_budget`]).
 static ASKED: AtomicU64 = AtomicU64::new(0);
+/// Title's own budget and the lowered budget from [`lower_budget`].
+static OWN: AtomicU64 = AtomicU64::new(0);
+static LOWERED: AtomicU64 = AtomicU64::new(0);
+/// Prestream pause GPU ceiling, GPU headroom remaining in this look/pause,
+/// and the `cardmem::room()` look index it came from.
+static CEILING: AtomicU64 = AtomicU64::new(0);
+static GPU_ROOM_LEFT: AtomicU64 = AtomicU64::new(0);
+static CEILING_LOOK: AtomicU64 = AtomicU64::new(0);
+static LOANS: AtomicU64 = AtomicU64::new(0);
+static PAUSE_SAID: AtomicU8 = AtomicU8::new(0);
+/// Lock-free live backing breakdown (`cpu_bytes` / `gpu_bytes`) from [`STATE`] for logging.
+static CPU_BYTES: AtomicU64 = AtomicU64::new(0);
+static GPU_BYTES: AtomicU64 = AtomicU64::new(0);
+const SAID_LENT: u8 = 1;
+const SAID_HELD: u8 = 2;
+const SAID_BLIND: u8 = 4;
+const SAID_GPU_LENT: u8 = 8;
+const SAID_DENIED_ZERO: u8 = 16;
+const SAID_DENIED_ROOM: u8 = 32;
+const SAID_DENIED_OWN: u8 = 64;
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
@@ -262,6 +293,8 @@ fn lower_budget() {
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
+    OWN.store(own, Relaxed);
+    LOWERED.store(asked, Relaxed);
     BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
@@ -355,6 +388,333 @@ impl Locked {
             }
         }
     }
+    fn set_budget(&self, v: u64) {
+        // SAFETY: the title's pool budget, written under `g_xmem_pager_lock`.
+        unsafe { (self.0.budget as *mut u64).write_volatile(v) }
+    }
+    fn log_policy_event(
+        &self,
+        requested_baseline: u64,
+        previous_cap: u64,
+        live_cap: u64,
+        request_type: &'static str,
+        gpu_headroom: Option<u64>,
+        reason: &'static str,
+    ) {
+        let mb = |b: u64| b >> 20;
+        tracing::info!(
+            requested_baseline_mb = mb(requested_baseline),
+            previous_cap_mb = mb(previous_cap),
+            live_cap_mb = mb(live_cap),
+            used_mb = mb(self.used()),
+            cpu_used_mb = mb(CPU_BYTES.load(Relaxed)),
+            gpu_used_mb = mb(GPU_BYTES.load(Relaxed)),
+            request_type,
+            gpu_headroom_mb = gpu_headroom.map(mb),
+            reason,
+            "streamed memory: pool cap policy"
+        );
+    }
+    fn set_budget_logged(
+        &self,
+        v: u64,
+        request_type: &'static str,
+        gpu_headroom: Option<u64>,
+        reason: &'static str,
+    ) {
+        let old = self.budget();
+        self.set_budget(v);
+        if old != v {
+            self.log_policy_event(LOWERED.load(Relaxed), old, v, request_type, gpu_headroom, reason);
+        }
+    }
+    fn streaming_pause(&self) -> bool {
+        self.0.pause != 0 && unsafe { (self.0.pause as *const u8).read_volatile() } & STREAMING_PAUSE != 0
+    }
+    #[cfg(test)]
+    fn lend(&self, asked: u64) -> bool {
+        self.lend_for(0, asked)
+    }
+    /// Bounded prestream loan during `STREAMING_PAUSE`, with separate CPU-backed vs
+    /// GPU-backed checks. `settle()` runs first so the baseline `LOWERED` floor is
+    /// preserved and GPU headroom is refreshed before evaluating the request.
+    fn lend_for(&self, cpu_asked: u64, gpu_asked: u64) -> bool {
+        #[cfg(test)]
+        tests::at_lend();
+        let pause = self.settle();
+        let request_type = match (cpu_asked > 0, gpu_asked > 0) {
+            (true, true) => "mixed",
+            (false, true) => "gpu_only",
+            _ => "cpu_only",
+        };
+        let asked = cpu_asked.saturating_add(gpu_asked);
+        let used = self.used();
+        let Some(need) = used.checked_add(asked) else {
+            return false;
+        };
+        let lowered = LOWERED.load(Relaxed);
+        let budget = self.budget();
+        if gpu_asked == 0 && need <= budget {
+            return true;
+        }
+        if gpu_asked > 0 && need <= lowered && need <= budget {
+            return true;
+        }
+        let mb = |b: u64| b >> 20;
+        let (_ceiling, room) = match pause {
+            Pause::Off => return false,
+            Pause::Blind => {
+                if PAUSE_SAID.fetch_or(SAID_BLIND, Relaxed) & SAID_BLIND == 0 {
+                    self.log_policy_event(lowered, budget, budget, request_type, None, "blind_no_card_figures");
+                    tracing::info!(
+                        "streamed memory: the title holds the game for the streaming around a point and its pool is \
+                         full at {} MB, with no figures of the card's memory: nothing is lent in this pause",
+                        mb(used)
+                    );
+                }
+                return false;
+            }
+            Pause::Held { ceiling, room } => (ceiling, room),
+        };
+        let own = OWN.load(Relaxed) & !0xFFFF;
+        if need > own {
+            if PAUSE_SAID.fetch_or(SAID_DENIED_OWN, Relaxed) & SAID_DENIED_OWN == 0 {
+                self.log_policy_event(
+                    lowered,
+                    budget,
+                    budget,
+                    request_type,
+                    Some(room),
+                    if gpu_asked > 0 { "gpu_growth_denied_own_ceiling" } else { "cpu_growth_denied_own_ceiling" },
+                );
+            }
+            return false;
+        }
+        if gpu_asked == 0 {
+            let Some(to) = loan(used, asked, budget, own) else {
+                return false;
+            };
+            if PAUSE_SAID.fetch_or(SAID_LENT, Relaxed) & SAID_LENT == 0 {
+                tracing::info!(
+                    budget_mb = mb(budget),
+                    own_mb = mb(OWN.load(Relaxed)),
+                    card_room_mb = mb(room),
+                    card_pending_mb = mb(crate::cardmem::in_flight_bytes()),
+                    reclaimable_mips_mb = mb(crate::mips::reclaimable_bytes()),
+                    "streamed memory: Prestream CPU-only loan past {} MB (GPU headroom {} MB, arena ceiling {} MB)",
+                    mb(budget),
+                    mb(room),
+                    mb(own)
+                );
+            }
+            self.set_budget_logged(to, request_type, Some(room), "prestream_cpu_loan");
+            LOANS.fetch_add(1, Relaxed);
+            return true;
+        }
+
+        let gpu_room_left = GPU_ROOM_LEFT.load(Relaxed);
+        if room == 0 || gpu_room_left == 0 {
+            if PAUSE_SAID.fetch_or(SAID_DENIED_ZERO, Relaxed) & SAID_DENIED_ZERO == 0 {
+                self.log_policy_event(
+                    lowered,
+                    budget,
+                    budget,
+                    request_type,
+                    Some(0),
+                    "gpu_growth_denied_zero_headroom",
+                );
+            }
+            return false;
+        }
+        if gpu_asked > gpu_room_left {
+            if PAUSE_SAID.fetch_or(SAID_DENIED_ROOM, Relaxed) & SAID_DENIED_ROOM == 0 {
+                self.log_policy_event(
+                    lowered,
+                    budget,
+                    budget,
+                    request_type,
+                    Some(gpu_room_left),
+                    "gpu_growth_denied_insufficient_headroom",
+                );
+            }
+            return false;
+        }
+
+        // Separate CPU vs GPU budgets: only GPU-backed bytes consume DXGI headroom
+        // (`GPU_ROOM_LEFT`), while `need` fits under the arena ceiling `own`.
+        let gpu_cap = own.min((used.saturating_add(cpu_asked).saturating_add(gpu_room_left)) & !0xFFFF);
+        if need > gpu_cap {
+            if PAUSE_SAID.fetch_or(SAID_DENIED_ROOM, Relaxed) & SAID_DENIED_ROOM == 0 {
+                self.log_policy_event(
+                    lowered,
+                    budget,
+                    budget,
+                    request_type,
+                    Some(gpu_room_left),
+                    "gpu_growth_denied_ceiling",
+                );
+            }
+            return false;
+        }
+        GPU_ROOM_LEFT.store(gpu_room_left - gpu_asked, Relaxed);
+        PAUSE_SAID.fetch_or(SAID_GPU_LENT, Relaxed);
+        if need <= budget {
+            return true;
+        }
+        let Some(to) = loan(used, asked, budget, gpu_cap) else {
+            GPU_ROOM_LEFT.store(gpu_room_left, Relaxed);
+            return false;
+        };
+        if PAUSE_SAID.fetch_or(SAID_LENT, Relaxed) & SAID_LENT == 0 {
+            tracing::info!(
+                budget_mb = mb(budget),
+                own_mb = mb(OWN.load(Relaxed)),
+                card_room_mb = mb(room),
+                card_pending_mb = mb(crate::cardmem::in_flight_bytes()),
+                reclaimable_mips_mb = mb(crate::mips::reclaimable_bytes()),
+                "streamed memory: the title holds the game for the streaming around a point and its pool is full at \
+                 {} MB: hand-outs past the budget are lent in this pause up to {} MB, its use and the card's room \
+                 (so that it does not take the pool for deadlocked)",
+                mb(used),
+                mb(gpu_cap)
+            );
+        }
+        self.set_budget_logged(
+            to,
+            request_type,
+            Some(gpu_room_left - gpu_asked),
+            if cpu_asked > 0 { "prestream_mixed_loan" } else { "prestream_gpu_loan" },
+        );
+        LOANS.fetch_add(1, Relaxed);
+        true
+    }
+    fn pause_ceiling(&self, look: u64, room: u64) -> u64 {
+        let ceiling = CEILING.load(Relaxed);
+        if ceiling != 0 && CEILING_LOOK.load(Relaxed) == look {
+            return ceiling;
+        }
+        let used = self.used();
+        let fresh = loan_ceiling(used, OWN.load(Relaxed), Some(room));
+        let (ceiling, room_left) = if ceiling == 0 {
+            (fresh, room)
+        } else {
+            (ceiling.min(fresh), GPU_ROOM_LEFT.load(Relaxed).min(room))
+        };
+        CEILING.store(ceiling, Relaxed);
+        GPU_ROOM_LEFT.store(room_left, Relaxed);
+        CEILING_LOOK.store(look, Relaxed);
+        ceiling
+    }
+    fn loans(&self) -> (u64, u64, u64) {
+        (self.budget(), LOANS.load(Relaxed), GPU_ROOM_LEFT.load(Relaxed))
+    }
+    fn unlend(&self, before: (u64, u64, u64)) {
+        LOANS.store(before.1, Relaxed);
+        GPU_ROOM_LEFT.store(before.2, Relaxed);
+        let floor = LOWERED.load(Relaxed).max(self.used().saturating_add(0xFFFF) & !0xFFFF);
+        let target = before.0.max(floor);
+        if self.budget() != target {
+            let room = crate::cardmem::room().1;
+            self.set_budget_logged(target, "unlend", room, "unlend_rollback");
+        }
+    }
+    fn settle(&self) -> Pause {
+        let lowered = LOWERED.load(Relaxed);
+        if lowered == 0 {
+            return Pause::Off;
+        }
+        let budget = self.budget();
+        let used = self.used();
+        let floor = lowered.max(used.saturating_add(0xFFFF) & !0xFFFF);
+        let mb = |b: u64| b >> 20;
+        if !self.streaming_pause() {
+            if CEILING.load(Relaxed) == 0 && budget == lowered && PAUSE_SAID.load(Relaxed) == 0 {
+                return Pause::Off;
+            }
+            CEILING.store(0, Relaxed);
+            GPU_ROOM_LEFT.store(0, Relaxed);
+            CEILING_LOOK.store(0, Relaxed);
+            if PAUSE_SAID.swap(0, Relaxed) != 0 {
+                tracing::info!(
+                    loans = LOANS.load(Relaxed),
+                    "streamed memory: the title's streaming pause is over with the budget at {} MB (in use {} MB); \
+                     it goes back to {} MB{}",
+                    mb(budget),
+                    mb(used),
+                    mb(lowered),
+                    if budget > lowered { " as the use falls" } else { "" }
+                );
+            }
+            let to = if budget < lowered { lowered } else { repaid(budget, lowered, used) };
+            if to != budget {
+                let reason = if budget < lowered {
+                    "pause_end_restore_baseline"
+                } else if to == lowered {
+                    "pause_end_repay_complete"
+                } else {
+                    "pause_end_repay"
+                };
+                self.set_budget_logged(to, "pause_end", crate::cardmem::room().1, reason);
+                if budget > lowered && to == lowered {
+                    tracing::info!("streamed memory: the budget lent is back at {} MB", mb(lowered));
+                }
+            }
+            return Pause::Off;
+        }
+        let (look, room) = crate::cardmem::room();
+        if budget < floor {
+            self.set_budget_logged(floor, "refresh", room, "restore_baseline_floor");
+        }
+        let Some(room) = room else {
+            return Pause::Blind;
+        };
+        let ceiling = self.pause_ceiling(look, room);
+        let held = (ceiling & !0xFFFF).max(floor);
+        if (ceiling & !0xFFFF) < lowered && PAUSE_SAID.fetch_or(SAID_HELD, Relaxed) & SAID_HELD == 0 {
+            self.log_policy_event(
+                lowered,
+                self.budget(),
+                self.budget().max(floor),
+                "refresh",
+                Some(room),
+                "preserve_baseline_low_gpu_headroom",
+            );
+            tracing::info!(
+                card_room_mb = mb(room),
+                "streamed memory: streaming pause has {} MB in use and {} MB GPU headroom; keeping title baseline \
+                 at {} MB (never shrinking below baseline) while blocking extra GPU loans",
+                mb(used),
+                mb(room),
+                mb(lowered)
+            );
+        }
+        if PAUSE_SAID.load(Relaxed) & SAID_GPU_LENT != 0 && self.budget() > held {
+            self.set_budget_logged(held, "refresh", Some(room), "trim_loan_to_gpu_ceiling");
+        }
+        Pause::Held { ceiling, room }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pause {
+    Off,
+    Blind,
+    Held { ceiling: u64, room: u64 },
+}
+
+fn loan(used: u64, asked: u64, budget: u64, ceiling: u64) -> Option<u64> {
+    let ceiling = ceiling & !0xFFFF;
+    let need = used.checked_add(asked)?;
+    (need <= ceiling).then(|| (need.saturating_add(LOAN_STEP) & !0xFFFF).max(budget).min(ceiling))
+}
+
+fn loan_ceiling(used: u64, own: u64, room: Option<u64>) -> u64 {
+    let Some(room) = room else { return used };
+    (own.min(used.saturating_add(room)) & !0xFFFF).max(used)
+}
+
+fn repaid(budget: u64, lowered: u64, used: u64) -> u64 {
+    budget.min(lowered.max(used.saturating_add(0xFFFF) & !0xFFFF))
 }
 
 /// What a block was handed out for.
@@ -476,29 +836,35 @@ struct State {
     small: BTreeMap<u32, Small>,
     runs: [[BTreeSet<u32>; 17]; 2],
     /// Blocks given back while a storage read still wrote them (first
-    /// page, order and committed pages): free again once it does not
-    /// ([`State::settle`]).
-    resting: Vec<(u32, usize, u32)>,
+    /// page, order, committed pages, and backing kind): free again once it
+    /// does not ([`State::settle`]).
+    resting: Vec<(u32, usize, u32, Kind)>,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
+    /// Live CPU-backed and GPU-backed bytes handed out (`cpu_bytes + gpu_bytes == counted`).
+    cpu_bytes: u64,
+    gpu_bytes: u64,
+    /// Pending bytes held in [`State::resting`] while DirectStorage reads finish.
+    resting_cpu_bytes: u64,
+    resting_gpu_bytes: u64,
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
 fn settle_resting(
-    resting: &mut Vec<(u32, usize, u32)>,
+    resting: &mut Vec<(u32, usize, u32, Kind)>,
     mut written: impl FnMut(u32, usize) -> bool,
-    mut release: impl FnMut(u32, usize, u32),
+    mut release: impl FnMut(u32, usize, u32, Kind),
 ) {
     let mut i = 0;
     while i < resting.len() {
-        let (page, order, committed) = resting[i];
+        let (page, order, committed, kind) = resting[i];
         if written(page, order) {
             i += 1;
         } else {
             // Resting ranges are independent; their order does not affect release.
             resting.swap_remove(i);
-            release(page, order, committed);
+            release(page, order, committed, kind);
         }
     }
 }
@@ -520,6 +886,10 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             counted: 0,
+            cpu_bytes: 0,
+            gpu_bytes: 0,
+            resting_cpu_bytes: 0,
+            resting_gpu_bytes: 0,
         }
     }
 
@@ -553,9 +923,14 @@ impl State {
     /// A block nothing holds any more, its first `committed` pages
     /// committed, goes back to the free ones and its pages to the system,
     /// unless a storage read still writes it: then it rests as it is.
-    fn give(&mut self, page: u32, order: usize, committed: u32) {
+    fn give(&mut self, page: u32, order: usize, committed: u32, kind: Kind) {
         if self.written(page, order) {
-            self.resting.push((page, order, committed));
+            self.resting.push((page, order, committed, kind));
+            let pending = u64::from(committed) * PAGE as u64;
+            match kind {
+                Kind::Cpu => self.resting_cpu_bytes = self.resting_cpu_bytes.saturating_add(pending),
+                Kind::Gpu => self.resting_gpu_bytes = self.resting_gpu_bytes.saturating_add(pending),
+            }
             add(RESTED, 1);
         } else {
             self.decommit(page, committed);
@@ -566,11 +941,21 @@ impl State {
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
         let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        let (resting, buddy, resting_cpu, resting_gpu) = (
+            &mut self.resting,
+            &mut self.buddy,
+            &mut self.resting_cpu_bytes,
+            &mut self.resting_gpu_bytes,
+        );
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
-            |page, order, committed| {
+            |page, order, committed, kind| {
+                let pending = u64::from(committed) * PAGE as u64;
+                match kind {
+                    Kind::Cpu => *resting_cpu = resting_cpu.saturating_sub(pending),
+                    Kind::Gpu => *resting_gpu = resting_gpu.saturating_sub(pending),
+                }
                 Self::decommit_at(base, page, committed);
                 buddy.give(page, order);
             },
@@ -646,8 +1031,19 @@ impl State {
             refuse(REFUSED_ROOM, round64k(bytes));
             return None;
         }
+        let rounded = round64k(bytes);
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
-        self.counted += round64k(bytes);
+        self.counted += rounded;
+        match kind {
+            Kind::Cpu => {
+                self.cpu_bytes += rounded;
+                CPU_BYTES.store(self.cpu_bytes, Relaxed);
+            }
+            Kind::Gpu => {
+                self.gpu_bytes += rounded;
+                GPU_BYTES.store(self.gpu_bytes, Relaxed);
+            }
+        }
         Some(self.address(page))
     }
 
@@ -668,9 +1064,20 @@ impl State {
             ));
             return None;
         }
+        let rounded = round64k(bytes);
         self.blocks.remove(&page);
-        self.give(page, b.order as usize, b.committed);
-        self.counted = self.counted.saturating_sub(round64k(bytes));
+        self.give(page, b.order as usize, b.committed, kind);
+        self.counted = self.counted.saturating_sub(rounded);
+        match kind {
+            Kind::Cpu => {
+                self.cpu_bytes = self.cpu_bytes.saturating_sub(rounded);
+                CPU_BYTES.store(self.cpu_bytes, Relaxed);
+            }
+            Kind::Gpu => {
+                self.gpu_bytes = self.gpu_bytes.saturating_sub(rounded);
+                GPU_BYTES.store(self.gpu_bytes, Relaxed);
+            }
+        }
         // The buffers whose memory lies in it have their pieces released, and the
         // ray-tracing structures named in it end.
         crate::pieces::released(address, PAGE << b.order);
@@ -715,7 +1122,10 @@ impl State {
             }
         }
         let asked = u64::from(n) * SLOT as u64;
-        if t.used() == t.budget() {
+        let (cpu_ask, gpu_ask) = if gpu { (0, PAGE as u64) } else { (PAGE as u64, 0) };
+        let exceeds_budget = t.used() >= t.budget();
+        let gpu_over_baseline = gpu && t.used().saturating_add(PAGE as u64) > LOWERED.load(Relaxed);
+        if (exceeds_budget || gpu_over_baseline) && !t.lend_for(cpu_ask, gpu_ask) {
             refuse(REFUSED_BUDGET, asked);
             return None;
         }
@@ -731,6 +1141,13 @@ impl State {
         }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
+        if gpu {
+            self.gpu_bytes += PAGE as u64;
+            GPU_BYTES.store(self.gpu_bytes, Relaxed);
+        } else {
+            self.cpu_bytes += PAGE as u64;
+            CPU_BYTES.store(self.cpu_bytes, Relaxed);
+        }
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
         add(SMALL_PAGES, 1);
         Some(self.address(page))
@@ -788,11 +1205,20 @@ impl State {
             self.set_small(page, s);
             return;
         }
-        self.index(page, self.small[&page], false);
-        self.small.remove(&page);
-        self.give(page, 0, 1);
+        let gpu = s.gpu;
+        if let Some(old) = self.small.remove(&page) {
+            self.index(page, old, false);
+        }
+        self.give(page, 0, 1, if gpu { Kind::Gpu } else { Kind::Cpu });
         t.set_used(t.used().wrapping_sub(PAGE as u64));
         self.counted = self.counted.saturating_sub(PAGE as u64);
+        if gpu {
+            self.gpu_bytes = self.gpu_bytes.saturating_sub(PAGE as u64);
+            GPU_BYTES.store(self.gpu_bytes, Relaxed);
+        } else {
+            self.cpu_bytes = self.cpu_bytes.saturating_sub(PAGE as u64);
+            CPU_BYTES.store(self.cpu_bytes, Relaxed);
+        }
         add(SMALL_EMPTIED, 1);
         // The title's pager unmaps it for both processors.
         let at = self.address(page);
@@ -820,31 +1246,54 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let t = Locked::take();
+    // SAFETY: by the contract.
+    let done = unsafe { alloc_map_locked(&t, map) };
+    t.settle();
+    done
+}
+
+unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
     // SAFETY: the map's header and chunks, by the contract.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
     let count = virtuals + physicals;
     // SAFETY: as above.
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
-    // The title's estimate before any hand-out: blocks by their 64 KiB, the
-    // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64
-    // KiB pages they would fill together.
-    let (mut slots, mut blocks) = (0u32, 0u64);
+    // The title's estimate before any hand-out: separate CPU-backed vs
+    // GPU-backed blocks/slots summed in total for the combined pool budget.
+    let (mut cpu_slots, mut cpu_blocks, mut gpu_slots, mut gpu_blocks) = (0u32, 0u64, 0u32, 0u64);
     for i in 0..count {
         let s = size(i);
+        let is_gpu = i >= virtuals;
         if s.wrapping_add(4095) < 0x10000 {
-            slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
+            let sl = (s.wrapping_add(4095) & 0xF000) as u32;
+            if is_gpu {
+                gpu_slots = gpu_slots.wrapping_add(sl);
+            } else {
+                cpu_slots = cpu_slots.wrapping_add(sl);
+            }
+        } else if is_gpu {
+            gpu_blocks = gpu_blocks.wrapping_add(round64k(s));
         } else {
-            blocks = blocks.wrapping_add(round64k(s));
+            cpu_blocks = cpu_blocks.wrapping_add(round64k(s));
         }
     }
+    let slots = cpu_slots.wrapping_add(gpu_slots);
+    let blocks = cpu_blocks.wrapping_add(gpu_blocks);
     let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
+    let cpu_ask = cpu_blocks.saturating_add(u64::from(cpu_slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
+    let gpu_ask = gpu_blocks.saturating_add(u64::from(gpu_slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
+    t.settle();
+    let before = t.loans();
+    let exceeds_budget = t.used().wrapping_add(total) > t.budget();
+    let gpu_over_baseline = gpu_ask > 0 && t.used().wrapping_add(total) > LOWERED.load(Relaxed);
+    if (exceeds_budget || gpu_over_baseline) && !t.lend_for(cpu_ask, gpu_ask) {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         return false;
     }
     let mut g = state();
     let Some(st) = g.as_mut() else {
+        t.unlend(before);
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
         return false;
     };
@@ -853,7 +1302,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
-            st.slots(&t, slots_for(s), gpu)
+            st.slots(t, slots_for(s), gpu)
         } else {
             st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
         };
@@ -870,12 +1319,13 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
+                st.unslot(t, at, slots_for(s), "a refused map's hand-out back");
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
             }
         }
+        t.unlend(before);
         add(REFUSED_MAPS, 1);
         return false;
     }
@@ -955,6 +1405,7 @@ pub unsafe fn free_map(map: *mut u8) {
             crate::texevents::unmapped(at, bytes as usize);
         }
     }
+    t.settle();
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
@@ -1209,7 +1660,11 @@ pub(crate) fn line(frames: f64) {
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
-    let (counted, resting) = state().as_ref().map_or((0, 0), |s| (s.counted, s.resting.len()));
+        let (counted, cpu_bytes, gpu_bytes, resting, resting_cpu, resting_gpu) = state()
+            .as_ref()
+            .map_or((0, 0, 0, 0, 0, 0), |s| {
+                (s.counted, s.cpu_bytes, s.gpu_bytes, s.resting.len(), s.resting_cpu_bytes, s.resting_gpu_bytes)
+            });
     let (used, budget) = title_use();
     let (textures, texture_bytes, texture_pages) =
         crate::texevents::placed_in(ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64);
@@ -1218,12 +1673,11 @@ pub(crate) fn line(frames: f64) {
          slot runs, {:.1} GPU slot runs ({:.1} new small pages); given back {:.1} CPU blocks, {:.1} GPU blocks, \
          {:.1} CPU slot runs, {:.1} GPU slot runs ({:.1} small pages emptied, {:.2} trims, {:.2} blocks made small \
          pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena; blocks given back \
-         under a read {:.2} (resting now {}); now in use {:.1} MB by its count, {:.1} MB by the title's \
-         (g_mem_stream_pool_used, budget {:.1} MB), arena committed {:.1} MB ({:.1} commits and {:.1} decommits a \
-         frame, {:.3} ms in them); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
-         textures placed in it now {} of \
-         {:.1} MB, {:.1} MB of that on pages that hold nothing else; loaded textures' pages given up to the system \
-         since the start {:.1} MB; broken invariants since the start {}",
+         under a read {:.2} (resting now {} = CPU {:.1} + GPU {:.1} MB); now in use {:.1} MB (CPU {:.1} + GPU {:.1} MB) \
+         by its count, {:.1} MB by the title's (g_mem_stream_pool_used, budget {:.1} MB), arena committed {:.1} MB \
+         ({:.1} commits and {:.1} decommits a frame, {:.3} ms in them); {:.1} asks whether a storage read writes a block, \
+         {:.3} ms in them; textures placed in it now {} of {:.1} MB, {:.1} MB of that on pages that hold nothing else; \
+         loaded textures' pages given up to the system since the start {:.1} MB; broken invariants since the start {}",
         c[BLOCKS_CPU],
         c[BLOCKS_GPU],
         c[SLOTS_CPU],
@@ -1241,7 +1695,11 @@ pub(crate) fn line(frames: f64) {
         c[REFUSED_ROOM],
         c[RESTED],
         resting,
+        mb(resting_cpu),
+        mb(resting_gpu),
         mb(counted),
+        mb(cpu_bytes),
+        mb(gpu_bytes),
         mb(used),
         mb(budget),
         mb(COMMITTED.load(Relaxed)),
@@ -1292,7 +1750,12 @@ mod tests {
     #[test]
     fn settling_resting_entries_reuses_capacity_while_reads_remain_in_flight() {
         let mut resting = Vec::with_capacity(8);
-        resting.extend([(1u32, 0usize, 1u32), (2, 0, 1), (3, 0, 1), (4, 0, 1)]);
+        resting.extend([
+            (1u32, 0usize, 1u32, Kind::Cpu),
+            (2, 0, 1, Kind::Gpu),
+            (3, 0, 1, Kind::Cpu),
+            (4, 0, 1, Kind::Gpu),
+        ]);
         let capacity = resting.capacity();
         let mut released = [0u32; 2];
         let mut released_count = 0;
@@ -1300,7 +1763,7 @@ mod tests {
         settle_resting(
             &mut resting,
             |page, _| page % 2 == 0,
-            |page, _, _| {
+            |page, _, _, _| {
                 released[released_count] = page;
                 released_count += 1;
             },
@@ -1309,14 +1772,14 @@ mod tests {
         released.sort_unstable();
         assert_eq!(released, [1, 3]);
         assert_eq!(resting.len(), 2);
-        assert!(resting.iter().all(|(page, _, _)| page % 2 == 0));
+        assert!(resting.iter().all(|(page, _, _, _)| page % 2 == 0));
         assert_eq!(resting.capacity(), capacity);
 
         for _ in 0..32 {
             settle_resting(
                 &mut resting,
                 |_, _| true,
-                |_, _, _| panic!("in-flight entries must remain"),
+                |_, _, _, _| panic!("in-flight entries must remain"),
             );
             assert_eq!(resting.capacity(), capacity);
         }
@@ -1421,5 +1884,517 @@ mod tests {
             r.note(t0 + REFUSALS_EVERY, Refused::default()),
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn a_loan_fits_the_hand_out_and_a_step_up_to_the_ceiling() {
+        assert_eq!(loan(2000 * MIB, 4 * MIB, 2000 * MIB, 3977 * MIB), Some(2068 * MIB));
+        assert_eq!(loan(3950 * MIB, 4 * MIB, 3950 * MIB, 3977 * MIB), Some(3977 * MIB));
+        assert_eq!(loan(3975 * MIB, 4 * MIB, 3975 * MIB, 3977 * MIB), None);
+        assert_eq!(loan(2000 * MIB, 4 * MIB, 3000 * MIB, 3977 * MIB), Some(3000 * MIB));
+        assert_eq!(loan(u64::MAX, 1, 0, u64::MAX), None);
+        assert_eq!(loan(2000 * MIB, 64 * MIB, 2164 * MIB, 2100 * MIB), Some(2100 * MIB));
+        assert_eq!(loan(2000 * MIB, 200 * MIB, 2164 * MIB, 2100 * MIB), None);
+        let k64 = 64 << 10;
+        assert_eq!(loan(2000 * MIB + k64 / 2, k64, 2000 * MIB, 2000 * MIB + 7 * k64 / 4), None);
+        assert_eq!(loan(2000 * MIB, k64, 2000 * MIB, 2000 * MIB + k64 + 1), Some(2000 * MIB + k64));
+    }
+
+    #[test]
+    fn the_ceiling_is_the_use_and_the_cards_room_never_the_budget() {
+        assert_eq!(loan_ceiling(1500 * MIB, 3977 * MIB, Some(500 * MIB)), 2000 * MIB);
+        assert_eq!(loan_ceiling(1500 * MIB, 3977 * MIB, Some(100 * MIB)), 1600 * MIB);
+        assert_eq!(loan_ceiling(2000 * MIB, 3977 * MIB, Some(700 * MIB)), 2700 * MIB);
+        assert_eq!(loan_ceiling(3000 * MIB, 3977 * MIB, Some(2000 * MIB)), 3977 * MIB);
+        assert_eq!(loan_ceiling(1500 * MIB, 3977 * MIB, Some(0)), 1500 * MIB);
+        assert_eq!(loan_ceiling(4000 * MIB, 3977 * MIB, Some(0)), 4000 * MIB);
+        assert_eq!(loan_ceiling(1500 * MIB, 3977 * MIB, None), 1500 * MIB);
+    }
+
+    #[test]
+    fn a_budget_lent_steps_back_with_the_use_and_never_under_it() {
+        assert_eq!(repaid(3000 * MIB, 2000 * MIB, 2500 * MIB), 2500 * MIB);
+        assert_eq!(repaid(3000 * MIB, 2000 * MIB, 2500 * MIB + 1), 2500 * MIB + 0x10000);
+        assert_eq!(repaid(3000 * MIB, 2000 * MIB, 1800 * MIB), 2000 * MIB);
+        assert_eq!(repaid(2500 * MIB, 2000 * MIB, 2600 * MIB), 2500 * MIB);
+        assert_eq!(repaid(2000 * MIB, 2000 * MIB, 2600 * MIB), 2000 * MIB);
+    }
+
+    static T_USED: AtomicU64 = AtomicU64::new(0);
+    static T_BUDGET: AtomicU64 = AtomicU64::new(0);
+    static T_STARVED: AtomicU8 = AtomicU8::new(0);
+    static T_PEAK: AtomicU64 = AtomicU64::new(0);
+    static T_CATEGORIES: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
+    static T_PAUSE: AtomicU8 = AtomicU8::new(0);
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    thread_local! {
+        static AT_LEND: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn at_lend() {
+        if let Some(f) = AT_LEND.with(|a| a.borrow_mut().take()) {
+            f();
+        }
+    }
+
+    fn at_next_lend(f: impl FnOnce() + 'static) {
+        AT_LEND.with(|a| *a.borrow_mut() = Some(Box::new(f)));
+    }
+
+    fn unarm_lend() -> bool {
+        AT_LEND.with(|a| a.borrow_mut().take()).is_some()
+    }
+
+    fn title_of_statics(used: u64, lowered: u64) -> std::sync::MutexGuard<'static, ()> {
+        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        extern "system" fn nothing(_: usize) {}
+        let _ = TITLE.set(Title {
+            lock: 0,
+            lock_fn: nothing as *const () as usize,
+            unlock_fn: nothing as *const () as usize,
+            used: T_USED.as_ptr() as usize,
+            budget: T_BUDGET.as_ptr() as usize,
+            starved: T_STARVED.as_ptr() as usize,
+            peak: T_PEAK.as_ptr() as usize,
+            categories: T_CATEGORIES.as_ptr() as usize,
+            pause: T_PAUSE.as_ptr() as usize,
+        });
+        T_USED.store(used, Relaxed);
+        T_BUDGET.store(lowered, Relaxed);
+        T_STARVED.store(0, Relaxed);
+        T_PAUSE.store(0, Relaxed);
+        OWN.store(3977 * MIB, Relaxed);
+        LOWERED.store(lowered, Relaxed);
+        CEILING.store(0, Relaxed);
+        GPU_ROOM_LEFT.store(0, Relaxed);
+        CEILING_LOOK.store(0, Relaxed);
+        LOANS.store(0, Relaxed);
+        PAUSE_SAID.store(0, Relaxed);
+        CPU_BYTES.store(0, Relaxed);
+        GPU_BYTES.store(0, Relaxed);
+        unarm_lend();
+        crate::cardmem::set_room(Some(4096 * MIB));
+        serial
+    }
+
+    #[test]
+    fn only_the_streaming_pause_lends_and_the_loan_is_repaid_after_it() {
+        let _serial = title_of_statics(2000 * MIB, 2000 * MIB);
+        let t = Locked::take();
+        assert!(!t.lend(4 * MIB));
+        assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB);
+        T_PAUSE.store(1, Relaxed);
+        assert!(!t.lend(4 * MIB));
+        T_PAUSE.store(STREAMING_PAUSE | 1, Relaxed);
+        assert!(t.lend(4 * MIB));
+        assert_eq!(T_BUDGET.load(Relaxed), 2068 * MIB);
+        assert_eq!(CEILING.load(Relaxed), 3977 * MIB);
+        T_USED.store(2004 * MIB, Relaxed);
+        t.settle();
+        assert_eq!(T_BUDGET.load(Relaxed), 2068 * MIB);
+        T_PAUSE.store(0, Relaxed);
+        t.settle();
+        assert_eq!(CEILING.load(Relaxed), 0);
+        assert_eq!(T_BUDGET.load(Relaxed), 2004 * MIB);
+        T_USED.store(1900 * MIB, Relaxed);
+        t.settle();
+        assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB);
+        LOWERED.store(0, Relaxed);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        T_USED.store(2000 * MIB, Relaxed);
+        assert!(!t.lend(4 * MIB));
+        assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB);
+    }
+
+    fn map_of(sizes: &[u64]) -> Vec<u8> {
+        map_of_kinds(sizes, &[])
+    }
+
+    fn map_of_kinds(virtuals: &[u64], physicals: &[u64]) -> Vec<u8> {
+        let sizes: Vec<u64> = virtuals.iter().chain(physicals).copied().collect();
+        let mut map = vec![0u8; 16 + 24 * sizes.len()];
+        map[0] = virtuals.len() as u8;
+        map[1] = physicals.len() as u8;
+        for (i, size) in sizes.iter().enumerate() {
+            map[16 + 24 * i + 16..16 + 24 * i + 24].copy_from_slice(&size.to_le_bytes());
+        }
+        map
+    }
+
+    #[test]
+    fn a_map_refused_after_its_loan_gives_the_loan_back() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let _serial = title_of_statics(2000 * MIB, 2000 * MIB);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        *state() = Some(State::new(base, 2));
+
+        let mut map = map_of(&[4096, 2 * PAGE as u64]);
+        assert!(!unsafe { alloc_map(map.as_mut_ptr()) });
+        assert_eq!(T_USED.load(Relaxed), 2000 * MIB);
+        assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB);
+        assert_eq!(LOANS.load(Relaxed), 0);
+        assert!(state().as_ref().is_some_and(|s| s.small.is_empty() && s.blocks.is_empty()));
+
+        let mut map = map_of(&[2 * PAGE as u64]);
+        assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        assert_eq!(T_USED.load(Relaxed), 2000 * MIB + 2 * PAGE as u64);
+        assert_eq!(T_BUDGET.load(Relaxed), 2064 * MIB + 2 * PAGE as u64);
+        assert_eq!(LOANS.load(Relaxed), 1);
+        unsafe { free_map(map.as_mut_ptr()) };
+        assert_eq!(T_USED.load(Relaxed), 2000 * MIB);
+        *state() = None;
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn a_loan_grows_the_pool_by_the_cards_room_past_its_use_not_its_budget_and_splits_cpu_gpu() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let page = PAGE as u64;
+        let _serial = title_of_statics(0, 3 * page);
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        *state() = Some(State::new(base, 4));
+
+        let mut cpu = map_of_kinds(&[2 * page], &[]);
+        assert!(unsafe { alloc_map(cpu.as_mut_ptr()) });
+        assert_eq!(T_USED.load(Relaxed), 2 * page);
+        assert!(state().as_ref().is_some_and(|s| s.cpu_bytes == 2 * page && s.gpu_bytes == 0));
+
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        crate::cardmem::set_room(Some(page));
+        let mut gpu = map_of_kinds(&[], &[2 * page]);
+        assert!(!unsafe { alloc_map(gpu.as_mut_ptr()) });
+        assert_eq!(T_BUDGET.load(Relaxed), 3 * page);
+        assert_eq!(T_USED.load(Relaxed), 2 * page);
+        assert_eq!(LOANS.load(Relaxed), 0);
+
+        T_PAUSE.store(0, Relaxed);
+        Locked::take().settle();
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        crate::cardmem::set_room(Some(2 * page));
+        assert!(unsafe { alloc_map(gpu.as_mut_ptr()) });
+        assert_eq!(T_USED.load(Relaxed), 4 * page);
+        assert!(state().as_ref().is_some_and(|s| s.cpu_bytes == 2 * page && s.gpu_bytes == 2 * page));
+
+        unsafe {
+            free_map(gpu.as_mut_ptr());
+            free_map(cpu.as_mut_ptr());
+        }
+        assert!(state().as_ref().is_some_and(|s| s.cpu_bytes == 0 && s.gpu_bytes == 0 && s.counted == 0));
+        *state() = None;
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn the_pause_ceiling_follows_a_falling_card_room_and_never_rises() {
+        let _serial = title_of_statics(2000 * MIB, 2000 * MIB);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        crate::cardmem::set_room(Some(400 * MIB));
+        let t = Locked::take();
+        assert!(t.lend(100 * MIB));
+        assert_eq!(CEILING.load(Relaxed), 2400 * MIB);
+        assert_eq!(T_BUDGET.load(Relaxed), 2164 * MIB);
+        T_USED.store(2100 * MIB, Relaxed);
+        crate::cardmem::set_room(Some(0));
+        t.settle();
+        assert_eq!(CEILING.load(Relaxed), 2100 * MIB);
+        assert_eq!(T_BUDGET.load(Relaxed), 2100 * MIB);
+        crate::cardmem::set_room(Some(1000 * MIB));
+        assert!(!t.lend(64 * MIB));
+        T_PAUSE.store(0, Relaxed);
+        T_USED.store(1900 * MIB, Relaxed);
+        t.settle();
+        assert_eq!(CEILING.load(Relaxed), 0);
+        assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB);
+    }
+
+    #[test]
+    fn the_budget_keeps_to_the_pause_and_the_cards_room_whatever_comes_between() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        struct Walk(u64);
+        impl Walk {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 >> 12;
+                self.0 ^= self.0 << 25;
+                self.0 ^= self.0 >> 27;
+                self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+            fn chunk(&mut self) -> u64 {
+                let page = PAGE as u64;
+                if self.below(2) == 0 { 1 + self.below(BIG - 1) } else { (1 + self.below(4)) * page - self.below(page / 2) }
+            }
+        }
+        let page = PAGE as u64;
+        let up = |b: u64| b.saturating_add(0xFFFF) & !0xFFFF;
+        let (start, lowered, own) = (1900 * MIB, 2000 * MIB, 3977 * MIB);
+        let (mut lent, mut refused, mut held, mut stepping, mut between_looks, mut between_pauses) = (0, 0, 0, 0, 0, 0);
+        for seed in [1u64, 2, 3, 1523, 2203, 2216, 0x5EED, 0xC0FFEE] {
+            let _serial = title_of_statics(start, lowered);
+            let base = unsafe { VirtualAlloc(std::ptr::null(), 512 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+            assert_ne!(base, 0);
+            *state() = Some(State::new(base, 512));
+            let mut walk = Walk(seed);
+            let mut maps: Vec<Vec<u8>> = Vec::new();
+            let mut reserved = start;
+            let mut room = Some(4096 * MIB);
+            let mut held_since_look = start;
+            let mut run = 0u64;
+            let mut last = (u64::MAX, 0u64);
+            for step in 0..3000 {
+                let (used0, budget0, loans0) = (T_USED.load(Relaxed), T_BUDGET.load(Relaxed), LOANS.load(Relaxed));
+                let paused0 = T_PAUSE.load(Relaxed) & STREAMING_PAUSE != 0;
+                let room0 = room;
+                let (mut hooked, mut between) = (false, false);
+                let ok;
+                match walk.below(16) {
+                    0..=5 => {
+                        let virtuals: Vec<u64> = (0..walk.below(4)).map(|_| walk.chunk()).collect();
+                        let mut physicals: Vec<u64> = (0..walk.below(4)).map(|_| walk.chunk()).collect();
+                        if virtuals.is_empty() && physicals.is_empty() {
+                            physicals.push(walk.chunk());
+                        }
+                        let small = virtuals.iter().chain(&physicals).filter(|&&s| s < BIG).count() as u64;
+                        let mut map = map_of_kinds(&virtuals, &physicals);
+                        let (mut look, mut toggle) = (None, false);
+                        if walk.below(3) == 0 {
+                            if walk.below(2) == 0 {
+                                look = Some(if walk.below(8) == 0 { None } else { Some(walk.below(700) * MIB) });
+                            }
+                            toggle = look.is_none() || walk.below(3) == 0;
+                            at_next_lend(move || {
+                                if let Some(r) = look {
+                                    crate::cardmem::set_room(r);
+                                }
+                                if toggle {
+                                    T_PAUSE.fetch_xor(STREAMING_PAUSE, Relaxed);
+                                }
+                            });
+                            ok = unsafe { alloc_map(map.as_mut_ptr()) };
+                            between = !unarm_lend();
+                        } else {
+                            ok = unsafe { alloc_map(map.as_mut_ptr()) };
+                        }
+                        if between {
+                            if let Some(r) = look {
+                                room = r;
+                                held_since_look = used0 + small * page;
+                                between_looks += 1;
+                            }
+                            if toggle {
+                                run += 1;
+                                between_pauses += 1;
+                            }
+                        }
+                        held_since_look = held_since_look.max(used0 + small * page);
+                        if ok {
+                            maps.push(map);
+                        } else {
+                            refused += 1;
+                            let at = format!("seed {seed} step {step}");
+                            assert_eq!(T_USED.load(Relaxed), used0, "{at}");
+                            assert_eq!(LOANS.load(Relaxed), loans0, "{at}");
+                        }
+                        hooked = true;
+                    }
+                    6..=8 => {
+                        if !maps.is_empty() {
+                            let mut map = maps.swap_remove(walk.below(maps.len() as u64) as usize);
+                            unsafe { free_map(map.as_mut_ptr()) };
+                            hooked = true;
+                        }
+                    }
+                    9 | 10 => {
+                        let ask = (1 + walk.below(640)) * page;
+                        let (u, b) = (T_USED.load(Relaxed), T_BUDGET.load(Relaxed));
+                        if u + ask > b {
+                            T_STARVED.store(1, Relaxed);
+                        } else {
+                            T_USED.store(u + ask, Relaxed);
+                            reserved += ask;
+                        }
+                    }
+                    11 => {
+                        let back = walk.below(reserved.min(640 * page) / page + 1) * page;
+                        T_USED.fetch_sub(back, Relaxed);
+                        reserved -= back;
+                    }
+                    12 | 13 => {
+                        room = if walk.below(8) == 0 { None } else { Some(walk.below(700) * MIB) };
+                        crate::cardmem::set_room(room);
+                        held_since_look = T_USED.load(Relaxed);
+                    }
+                    _ => {
+                        T_PAUSE.fetch_xor(STREAMING_PAUSE, Relaxed);
+                        if walk.below(4) == 0 {
+                            T_PAUSE.fetch_xor(1, Relaxed);
+                        }
+                        run += 1;
+                    }
+                }
+                held_since_look = held_since_look.max(T_USED.load(Relaxed));
+                if !hooked {
+                    continue;
+                }
+                let (used, budget, ceiling, loans) =
+                    (T_USED.load(Relaxed), T_BUDGET.load(Relaxed), CEILING.load(Relaxed), LOANS.load(Relaxed));
+                let paused = T_PAUSE.load(Relaxed) & STREAMING_PAUSE != 0;
+                let st_guard = state();
+                let st_ref = st_guard.as_ref().unwrap();
+                assert_eq!(st_ref.cpu_bytes + st_ref.gpu_bytes, st_ref.counted);
+                assert_eq!(used, reserved + st_ref.counted);
+                drop(st_guard);
+                assert!(budget >= lowered && budget <= own.max(up(used)), "{seed}:{step}: budget={budget} lowered={lowered}");
+                if budget < budget0 {
+                    assert!(budget >= lowered.max(up(used.min(used0))));
+                }
+                if loans > loans0 {
+                    lent += 1;
+                }
+                if !between && !(paused0 && paused) {
+                    assert_eq!(loans, loans0);
+                }
+                if !between && room0.is_none() {
+                    assert_eq!(loans, loans0);
+                }
+                if paused {
+                    let Some(r) = room else { continue };
+                    let most = (own.min(held_since_look + r) & !0xFFFF).max(held_since_look);
+                    assert!(ceiling != 0 && ceiling <= most);
+                    if last.0 == run {
+                        assert!(ceiling <= last.1);
+                    }
+                    last = (run, ceiling);
+                    held += u64::from(r < 100 * MIB && budget >= lowered);
+                } else {
+                    assert_eq!(ceiling, 0);
+                    assert!(budget == lowered || (budget > lowered && budget <= up(used)));
+                    stepping += u64::from(budget > lowered);
+                }
+            }
+            for mut map in maps {
+                unsafe { free_map(map.as_mut_ptr()) };
+            }
+            assert_eq!(T_USED.load(Relaxed), reserved);
+            assert!(state().as_ref().is_some_and(|s| s.counted == 0 && s.blocks.is_empty() && s.small.is_empty()));
+            *state() = None;
+            unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        }
+        assert!(
+            lent > 0 && refused > 0 && held > 0 && stepping > 0 && between_looks > 0 && between_pauses > 0,
+            "lent={lent} refused={refused} held={held} stepping={stepping} between_looks={between_looks} between_pauses={between_pauses}"
+        );
+    }
+
+    #[test]
+    fn state_tracks_pending_resting_bytes_by_backing_kind() {
+        let mut st = State::new(0x1000_0000, 8);
+        // Track pending resting CPU vs GPU blocks via `settle_resting` without mutating global `IN_FLIGHT`.
+        st.resting.push((0, 0, 1, Kind::Cpu));
+        st.resting.push((1, 1, 2, Kind::Gpu));
+        st.resting_cpu_bytes = PAGE as u64;
+        st.resting_gpu_bytes = 2 * PAGE as u64;
+        assert_eq!(st.resting_cpu_bytes, PAGE as u64);
+        assert_eq!(st.resting_gpu_bytes, 2 * PAGE as u64);
+
+        let mut r = std::mem::take(&mut st.resting);
+        settle_resting(&mut r, |_, _| true, |_, _, _, _| unreachable!());
+        assert_eq!(r.len(), 2);
+
+        settle_resting(
+            &mut r,
+            |page, _| page == 1,
+            |_, _, committed, kind| {
+                let p = u64::from(committed) * PAGE as u64;
+                match kind {
+                    Kind::Cpu => st.resting_cpu_bytes -= p,
+                    Kind::Gpu => st.resting_gpu_bytes -= p,
+                }
+            },
+        );
+        assert_eq!(st.resting_cpu_bytes, 0);
+        assert_eq!(st.resting_gpu_bytes, 2 * PAGE as u64);
+        assert_eq!(r.len(), 1);
+    }
+
+    #[test]
+    fn zero_headroom_refresh_and_failed_loan_never_ratchet_below_baseline() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let _serial = title_of_statics(603 * MIB, 2500 * MIB);
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 64 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        *state() = Some(State::new(base, 64));
+
+        // Reproduces the 02:00:01 & 02:05:11 pauses where card room is small/zero:
+        // budget must remain at the 2500 MB configured baseline and never shrink to 1969 MB or 2499 MB.
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        crate::cardmem::set_room(Some(1366 * MIB));
+        Locked::take().settle();
+        assert_eq!(T_BUDGET.load(Relaxed), 2500 * MIB);
+
+        T_USED.store(2499 * MIB, Relaxed);
+        crate::cardmem::set_room(Some(0));
+        Locked::take().settle();
+        assert_eq!(T_BUDGET.load(Relaxed), 2500 * MIB);
+
+        // Simulated failed GPU loan at the boundary must keep baseline intact and deny GPU growth.
+        let t = Locked::take();
+        let before = t.loans();
+        assert!(!t.lend_for(0, 2 * MIB));
+        t.unlend(before);
+        assert_eq!(T_BUDGET.load(Relaxed), 2500 * MIB);
+        assert_eq!(LOANS.load(Relaxed), 0);
+
+        // Actual `alloc_map` GPU request past baseline with 0 DXGI headroom is refused cleanly.
+        let mut gpu = map_of_kinds(&[], &[2 * MIB]);
+        assert!(!unsafe { alloc_map(gpu.as_mut_ptr()) });
+        assert_eq!(T_BUDGET.load(Relaxed), 2500 * MIB);
+        assert_eq!(T_USED.load(Relaxed), 2499 * MIB);
+
+        *state() = None;
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn cpu_only_prestream_loans_proceed_with_zero_gpu_headroom_while_gpu_growth_is_denied() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let page = PAGE as u64;
+        let _serial = title_of_statics(2499 * MIB, 2500 * MIB);
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 128 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        *state() = Some(State::new(base, 128));
+
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        crate::cardmem::set_room(Some(0));
+
+        // Pure virtual (CPU-backed) Prestream map succeeds up to `OWN` even with zero DXGI headroom.
+        let mut cpu = map_of_kinds(&[2 * MIB], &[]);
+        assert!(unsafe { alloc_map(cpu.as_mut_ptr()) });
+        assert_eq!(T_USED.load(Relaxed), 2501 * MIB);
+        assert!(T_BUDGET.load(Relaxed) >= 2501 * MIB);
+        assert_eq!(LOANS.load(Relaxed), 1);
+
+        // Even though `T_BUDGET` expanded with `LOAN_STEP` for CPU pages, a GPU-backed map
+        // above `LOWERED` must still be denied while GPU headroom is zero.
+        let mut gpu = map_of_kinds(&[], &[2 * MIB]);
+        assert!(!unsafe { alloc_map(gpu.as_mut_ptr()) });
+        assert_eq!(T_USED.load(Relaxed), 2501 * MIB);
+
+        // Also verify small GPU slot pages cannot sneak past `LOWERED` using CPU loan slack.
+        let mut gpu_small = map_of_kinds(&[], &[page / 4]);
+        assert!(!unsafe { alloc_map(gpu_small.as_mut_ptr()) });
+        assert_eq!(T_USED.load(Relaxed), 2501 * MIB);
+
+        unsafe { free_map(cpu.as_mut_ptr()) };
+        assert_eq!(T_USED.load(Relaxed), 2499 * MIB);
+        *state() = None;
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 }
