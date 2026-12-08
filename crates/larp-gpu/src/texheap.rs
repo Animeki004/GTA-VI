@@ -149,11 +149,11 @@ pub(crate) enum TextureAllocError {
 }
 
 /// Soft ceiling for optional streamed texture heap growth past the global
-/// DXGI target: keeps ~1/3 of target (bounded to 768–896 MiB) available so
+/// DXGI target: keeps ~1/4 of target (bounded to 736–768 MiB) available so
 /// tight card budgets don't starve visible character/world SRVs to NULL while
-/// still capping unbounded streamed growth.
+/// preventing `texheap` fragmentation from pinning excess VRAM on 4 GiB GPUs.
 fn optional_past_target_cap(target: u64) -> u64 {
-    (target / 3).clamp(768 << 20, 896 << 20)
+    (target / 4).clamp(736 << 20, 768 << 20)
 }
 
 fn should_allow_optional_past_target(
@@ -350,10 +350,11 @@ mod tests {
 
     #[test]
     fn optional_past_target_cap_is_clamped_to_safe_bounds() {
-        assert_eq!(optional_past_target_cap(1500 << 20), 768 << 20);
-        assert_eq!(optional_past_target_cap(2644 << 20), (2644 << 20) / 3);
-        assert_eq!(optional_past_target_cap(3088 << 20), 896 << 20);
-        assert_eq!(optional_past_target_cap(8192 << 20), 896 << 20);
+        assert_eq!(optional_past_target_cap(1500 << 20), 736 << 20);
+        assert_eq!(optional_past_target_cap(2644 << 20), 736 << 20);
+        assert_eq!(optional_past_target_cap(3000 << 20), 750 << 20);
+        assert_eq!(optional_past_target_cap(3088 << 20), 768 << 20);
+        assert_eq!(optional_past_target_cap(8192 << 20), 768 << 20);
     }
 
     #[test]
