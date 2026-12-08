@@ -148,6 +148,23 @@ pub(crate) enum TextureAllocError {
     Permanent,
 }
 
+/// Soft ceiling for optional streamed texture heap growth past the global
+/// DXGI target: keeps ~1/3 of target (bounded to 768–896 MiB) available so
+/// tight card budgets don't starve visible character/world SRVs to NULL while
+/// still capping unbounded streamed growth.
+fn optional_past_target_cap(target: u64) -> u64 {
+    (target / 3).clamp(768 << 20, 896 << 20)
+}
+
+fn should_allow_optional_past_target(
+    optional: bool,
+    current_heap_bytes: u64,
+    grow_cost: u64,
+    target: Option<u64>,
+) -> bool {
+    optional && target.is_some_and(|t| current_heap_bytes.saturating_add(grow_cost) <= optional_past_target_cap(t))
+}
+
 #[track_caller]
 pub(crate) fn try_texture(
     host: &crate::host::Host,
@@ -203,9 +220,17 @@ pub(crate) fn try_texture(
         }
         reservation = crate::cardmem::reserve_grow(cost, false);
     }
+    let allow_optional_past_target = reservation.is_none()
+        && optional
+        && should_allow_optional_past_target(
+            optional,
+            bytes_raw(allocator.0),
+            cost,
+            crate::cardmem::figures().map(|f| f.target()),
+        );
     let (guard, past_target) = match reservation {
         Some(g) => (g, false),
-        None if optional => {
+        None if optional && !allow_optional_past_target => {
             OPT_REFUSED_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             OPT_REFUSED_STATS[1].fetch_add(cost, std::sync::atomic::Ordering::Relaxed);
             crate::cardmem::add(crate::cardmem::GROW_REFUSED, 1);
@@ -317,4 +342,28 @@ pub(crate) fn diag_snapshot() -> [u64; 8] {
         RECLAIM_STATS[2].load(Relaxed),
         RECLAIM_STATS[3].load(Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BLOCK, optional_past_target_cap, should_allow_optional_past_target};
+
+    #[test]
+    fn optional_past_target_cap_is_clamped_to_safe_bounds() {
+        assert_eq!(optional_past_target_cap(1500 << 20), 768 << 20);
+        assert_eq!(optional_past_target_cap(2644 << 20), (2644 << 20) / 3);
+        assert_eq!(optional_past_target_cap(3088 << 20), 896 << 20);
+        assert_eq!(optional_past_target_cap(8192 << 20), 896 << 20);
+    }
+
+    #[test]
+    fn optional_past_target_growth_stops_at_ceiling() {
+        let target = Some(2644 << 20);
+        let cap = optional_past_target_cap(2644 << 20);
+        assert!(should_allow_optional_past_target(true, 704 << 20, BLOCK, target));
+        assert!(should_allow_optional_past_target(true, cap - BLOCK, BLOCK, target));
+        assert!(!should_allow_optional_past_target(true, cap, BLOCK, target));
+        assert!(!should_allow_optional_past_target(false, 704 << 20, BLOCK, target));
+        assert!(!should_allow_optional_past_target(true, 704 << 20, BLOCK, None));
+    }
 }

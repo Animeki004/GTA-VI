@@ -56,12 +56,19 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// A heap's size, and the largest buffer cut from one (larger ones are
-/// committed, as before).
-const HEAP: u64 = 128 << 20;
-const MOST: u64 = 32 << 20;
+/// A heap's size (`32 MiB` bounds spare and tail slack on 4 GiB cards while
+/// packing `sparse::CHUNK` `4 MiB` runs cleanly), and the largest buffer cut from
+/// one (larger ones are committed, as before).
+const HEAP: u64 = 32 << 20;
+const MOST: u64 = 16 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
+
+const TIGHT_CARD_ROOM_THRESHOLD: u64 = 128 << 20;
+
+fn should_release_empty(empty: bool, other_empty: bool, is_card: bool, card_room: Option<u64>) -> bool {
+    empty && (other_empty || (is_card && card_room.is_some_and(|r| r < TIGHT_CARD_ROOM_THRESHOLD)))
+}
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -249,8 +256,10 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
+        let empty = pool.heaps[heap].as_ref().is_some_and(Heap::empty);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        let card_room = if kind == Kind::Card as usize { crate::cardmem::room().1 } else { None };
+        if should_release_empty(empty, other_empty(), kind == Kind::Card as usize, card_room) {
             pool.heaps[heap].take()
         } else {
             None
@@ -463,4 +472,29 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HEAP, MOST, STEP, TIGHT_CARD_ROOM_THRESHOLD, should_release_empty};
+
+    #[test]
+    fn heap_bounds_fit_sparse_chunks_with_small_slack() {
+        assert_eq!(HEAP, 32 << 20);
+        assert_eq!(MOST, 16 << 20);
+        assert_eq!(HEAP % STEP, 0);
+        assert_eq!(MOST % STEP, 0);
+        assert!(MOST <= HEAP);
+    }
+
+    #[test]
+    fn releases_empty_card_spare_only_when_room_is_tight_or_duplicate() {
+        assert!(!should_release_empty(false, true, true, Some(0)));
+        assert!(!should_release_empty(true, false, true, None));
+        assert!(!should_release_empty(true, false, true, Some(TIGHT_CARD_ROOM_THRESHOLD)));
+        assert!(should_release_empty(true, false, true, Some(TIGHT_CARD_ROOM_THRESHOLD - 1)));
+        assert!(should_release_empty(true, true, true, Some(512 << 20)));
+        assert!(!should_release_empty(true, false, false, Some(0)));
+        assert!(should_release_empty(true, true, false, Some(0)));
+    }
 }
