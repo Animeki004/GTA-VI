@@ -2158,10 +2158,10 @@ fn presents_ahead_line() {
         return;
     }
     let n = p.presents as f64;
-    tracing::debug!(
+    tracing::info!(
         "presents sent ahead: {} since the last line; earlier presents the card had not finished at each: {:.2} on \
          average, {} at most; the swap chain's Present call {:.2} ms on average, {:.1} ms the longest; from that call \
-         to the present's flight landing {:.1} ms on average, {:.1} ms the longest ({} landed)",
+         to GPU copy completion {:.1} ms on average, {:.1} ms the longest ({} completed, {} still pending)",
         p.presents,
         p.air.0 as f64 / n,
         p.air.1,
@@ -2170,6 +2170,7 @@ fn presents_ahead_line() {
         if p.land.0 == 0 { 0.0 } else { p.land.1 as f64 / p.land.0 as f64 / 1000.0 },
         p.land.2 as f64 / 1000.0,
         p.land.0,
+        p.flying.len(),
     );
     (p.presents, p.air, p.call, p.land) = (0, (0, 0), (0, 0), (0, 0, 0));
 }
@@ -2843,6 +2844,11 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        // NVIDIA's graphics stages read user data at rows the driver cannot know
+        // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
+        larp_shader::emit::set_host_nvidia(
+            adapter.as_ref().and_then(|a| a.GetDesc1().ok()).is_some_and(|d| d.VendorId == 0x10de),
+        );
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
@@ -6733,6 +6739,19 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+}
+
+/// Test whether the title reuses rendering data before the previous frame
+/// finishes, while retaining late submission within each frame.
+fn wait_after_present() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_WAIT_AFTER_PRESENT");
+        if on {
+            tracing::info!("frame boundary: waiting for each presented frame's GPU submission");
+        }
+        on
+    })
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -14273,7 +14292,6 @@ impl Meter {
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
-        presents_ahead_line();
         crate::shadow::back_line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -14454,6 +14472,7 @@ impl Meter {
                 making = crate::pipeline::making(),
                 busy = busy_text(busy),
             );
+            presents_ahead_line();
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 tracing::info!("{}", card_memory_line(groups));
             }
@@ -16571,6 +16590,9 @@ impl Host {
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
+            }
+            if flown != 0 && wait_after_present() {
+                relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= flown);
             }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]

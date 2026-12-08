@@ -310,6 +310,18 @@ const CHOSEN_SAMPLERS: &[u64] = include!("by_hash/chosen_samplers.rs");
 /// number, so the program must not reach past it: say in the entry what bounds its addresses.
 const OWN_BARRIERS: &[(u64, u32)] = include!("by_hash/own_barriers.rs");
 
+/// Initial shared-memory stores proved to write disjoint dwords across all lanes. Entries name
+/// the two entry stores and the conditional store in a specific shader container.
+const DISJOINT_LDS_WRITES: &[(u64, [usize; 3])] = &[
+    // Wind projection, 4x4x4. The entry stores fill the core and the X/Y faces of a 6x6x6
+    // tile. The conditional store fills the Z faces at interior X/Y.
+    (0xa25ed0e3d4d521ba, [256, 268, 328]),
+];
+
+pub(super) fn disjoint_lds_writes(h: u64) -> Option<[usize; 3]> {
+    DISJOINT_LDS_WRITES.iter().find(|e| e.0 == h).map(|e| e.1)
+}
+
 /// Pixel programs whose unordered views are all rasterizer ordered on the console (its
 /// primitive-ordered section, which waits for the earlier overlapping waves before it reads
 /// and writes them): every UAV handle of the program is declared rasterizer ordered
@@ -535,6 +547,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    if super::host_uses_wave32() && let Some(stores) = disjoint_lds_writes(h) {
+        f.u64(9);
+        f.list(&stores, |f, &offset| f.usize(offset));
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -588,6 +605,27 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wind_projection_stores_use_disjoint_dwords() {
+        let mut written = std::collections::HashSet::new();
+        for lane in 0..64 {
+            let (x, y, z) = (lane % 4, lane / 4 % 4, lane / 16);
+            let (face_x, face_y) = match y {
+                0 => (x, -1),
+                1 => (x, 4),
+                2 => (-1, x),
+                _ => (4, x),
+            };
+            let core = 37 + 36 * x + 6 * (y + 1);
+            assert!(written.insert(core + z));
+            assert!(written.insert(43 + 36 * face_x + 6 * face_y + z));
+            if z < 2 {
+                assert!(written.insert(core + if z == 0 { -1 } else { 4 }));
+            }
+        }
+        assert_eq!(written.len(), 160);
+    }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy

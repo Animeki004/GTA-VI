@@ -1123,9 +1123,11 @@ impl State {
         }
         let asked = u64::from(n) * SLOT as u64;
         let (cpu_ask, gpu_ask) = if gpu { (0, PAGE as u64) } else { (PAGE as u64, 0) };
-        let exceeds_budget = t.used() >= t.budget();
-        let gpu_over_baseline = gpu && t.used().saturating_add(PAGE as u64) > LOWERED.load(Relaxed);
+        let need = t.used().saturating_add(PAGE as u64);
+        let exceeds_budget = need > t.budget();
+        let gpu_over_baseline = gpu && need > LOWERED.load(Relaxed);
         if (exceeds_budget || gpu_over_baseline) && !t.lend_for(cpu_ask, gpu_ask) {
+            t.starve();
             refuse(REFUSED_BUDGET, asked);
             return None;
         }
@@ -1258,37 +1260,26 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
     let count = virtuals + physicals;
     // SAFETY: as above.
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
-    // The title's estimate before any hand-out: separate CPU-backed vs
-    // GPU-backed blocks/slots summed in total for the combined pool budget.
-    let (mut cpu_slots, mut cpu_blocks, mut gpu_slots, mut gpu_blocks) = (0u32, 0u64, 0u32, 0u64);
+    // Reserve dedicated blocks before placing any chunks. Small chunks can
+    // fit into pages already charged to the pool. State::slots charges them
+    // only when it has to commit a new page.
+    let (mut cpu_blocks, mut gpu_blocks) = (0u64, 0u64);
     for i in 0..count {
         let s = size(i);
-        let is_gpu = i >= virtuals;
-        if s.wrapping_add(4095) < 0x10000 {
-            let sl = (s.wrapping_add(4095) & 0xF000) as u32;
-            if is_gpu {
-                gpu_slots = gpu_slots.wrapping_add(sl);
-            } else {
-                cpu_slots = cpu_slots.wrapping_add(sl);
-            }
-        } else if is_gpu {
-            gpu_blocks = gpu_blocks.wrapping_add(round64k(s));
-        } else {
-            cpu_blocks = cpu_blocks.wrapping_add(round64k(s));
+        if s >= BIG {
+            let blocks = if i < virtuals { &mut cpu_blocks } else { &mut gpu_blocks };
+            *blocks = blocks.saturating_add(round64k(s));
         }
     }
-    let slots = cpu_slots.wrapping_add(gpu_slots);
-    let blocks = cpu_blocks.wrapping_add(gpu_blocks);
-    let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    let cpu_ask = cpu_blocks.saturating_add(u64::from(cpu_slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    let gpu_ask = gpu_blocks.saturating_add(u64::from(gpu_slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
+    let blocks = cpu_blocks.saturating_add(gpu_blocks);
     t.settle();
     let before = t.loans();
-    let exceeds_budget = t.used().wrapping_add(total) > t.budget();
-    let gpu_over_baseline = gpu_ask > 0 && t.used().wrapping_add(total) > LOWERED.load(Relaxed);
-    if (exceeds_budget || gpu_over_baseline) && !t.lend_for(cpu_ask, gpu_ask) {
+    let need = t.used().saturating_add(blocks);
+    let exceeds_budget = blocks > 0 && need > t.budget();
+    let gpu_over_baseline = gpu_blocks > 0 && need > LOWERED.load(Relaxed);
+    if (exceeds_budget || gpu_over_baseline) && !t.lend_for(cpu_blocks, gpu_blocks) {
         t.starve();
-        refuse(REFUSED_BUDGET, total);
+        refuse(REFUSED_BUDGET, blocks);
         return false;
     }
     let mut g = state();
@@ -1297,6 +1288,7 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
         return false;
     };
+    t.set_used(need);
     let mut done = 0;
     for i in 0..count {
         let s = size(i);
@@ -1325,6 +1317,7 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
             }
         }
+        t.set_used(t.used().saturating_sub(blocks));
         t.unlend(before);
         add(REFUSED_MAPS, 1);
         return false;
@@ -1333,7 +1326,6 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
         let s = size(i);
         let gpu = i >= virtuals;
         if s >= BIG {
-            t.set_used(t.used().wrapping_add(round64k(s)));
             add(if gpu { BLOCKS_GPU } else { BLOCKS_CPU }, 1);
         } else {
             add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
@@ -2022,6 +2014,31 @@ mod tests {
             map[16 + 24 * i + 16..16 + 24 * i + 24].copy_from_slice(&size.to_le_bytes());
         }
         map
+    }
+
+    #[test]
+    fn small_map_reuses_a_committed_page_at_budget() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let _serial = title_of_statics(0, PAGE as u64);
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        *state() = Some(State::new(base, 2));
+
+        let mut first = map_of(&[2 * SLOT as u64]);
+        let mut second = map_of(&[SLOT as u64]);
+        let mut new_page = map_of(&[14 * SLOT as u64]);
+        assert!(unsafe { alloc_map(first.as_mut_ptr()) });
+        assert!(unsafe { alloc_map(second.as_mut_ptr()) });
+        assert!(!unsafe { alloc_map(new_page.as_mut_ptr()) });
+        assert_eq!(T_USED.load(Relaxed), PAGE as u64);
+
+        unsafe {
+            free_map(second.as_mut_ptr());
+            free_map(first.as_mut_ptr());
+        }
+        assert_eq!(T_USED.load(Relaxed), 0);
+        *state() = None;
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]
