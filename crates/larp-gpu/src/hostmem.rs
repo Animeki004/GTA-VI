@@ -377,10 +377,20 @@ static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
+/// Runtime switch `LARP_LOG_DIAG_MEM=1`: emits the periodic host/card memory
+/// breakdown (`second`) and bounded trace diagnostics at `INFO` even in a
+/// non-`diagnostics` release build.
+#[inline]
+pub(crate) fn diag_mem() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_LOG_DIAG_MEM").is_some_and(|v| v == "1"))
+}
+
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    let diag = diag_mem();
+    if !tracing::enabled!(tracing::Level::DEBUG) && !diag { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
@@ -391,13 +401,13 @@ pub(crate) fn second() {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
-    line(groups, passed);
+    line(groups, passed, diag);
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
 /// the panel.
-fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
+fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, diag_info: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
     let kept = crate::mips::kept_bytes();
@@ -430,7 +440,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    let msg = format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
@@ -467,4 +477,26 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+    if diag_info {
+        tracing::info!("{msg}");
+        let th = crate::texheap::diag_snapshot();
+        let te = crate::texevents::diag_stats();
+        let (rel_cnt, rel_bytes, reaper_bytes) = crate::host::retired_release_stats();
+        let cad = crate::frame::cadence_stats();
+        let nr = crate::descriptor::host::diag_null_stats();
+        tracing::info!(
+            "diag mem detail: texheap req_grow={} ({} MB) opt_refused={} ({} MB) reclaim_calls={} reclaimed_pieces={} MB heaps_freed={} MB reclaim_retry_ok={}; \
+             texevents alive={} ({} MB) pending_tex_retire={} ({} MB) lingering={} deferred={} retried={} retry_ok={} cooldown_skip={} perm_fail={}; \
+             host retire waiting={} release_queue={} ({} MB) reaper={} MB; \
+             null_views no_entry={} other={} creation={} deferred_or_refused={} fits_failed={} buf_srv={} buf_uav={} not_filled={}; \
+             frame cadence jumps={} extra_ticks={} max_delta={}",
+            th[0], mb(th[1]), th[2], mb(th[3]), th[4], mb(th[5]), mb(th[6]), th[7],
+            te[0], mb(te[1]), te[2], mb(te[3]), te[4], te[5], te[6], te[7], te[8], te[9],
+            crate::host::retired_waiting(), rel_cnt, rel_bytes >> 20, reaper_bytes >> 20,
+            nr[0], nr[1], nr[2], nr[3], nr[4], nr[5], nr[6], nr[7],
+            cad[0], cad[1], cad[2],
+        );
+    } else {
+        tracing::debug!("{msg}");
+    }
 }

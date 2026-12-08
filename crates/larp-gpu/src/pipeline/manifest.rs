@@ -232,6 +232,11 @@ pub(crate) fn forget(key: &str) {
     }
 }
 
+/// Whether the manifest has entries not yet flushed to disk.
+pub(crate) fn dirty() -> bool {
+    MANIFEST.get().is_some_and(|loaded| state(loaded).dirty)
+}
+
 /// `verify`: whether the name the pipeline with `key` was described under
 /// (`actual`) is the one the manifest has; a mismatch is counted and said.
 pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool {

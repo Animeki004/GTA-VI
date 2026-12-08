@@ -180,6 +180,12 @@ impl Shader {
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
+                        if t.replaced
+                            && !t.host.root_srvs.contains(&larp_shader::emit::SLOT_MEMORY)
+                            && !t.host.root_uavs.contains(&larp_shader::emit::SLOT_FAULTS)
+                        {
+                            t.stores_by_address = false;
+                        }
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }

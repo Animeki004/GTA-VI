@@ -46,8 +46,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
-    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
-    USER_GROUP_BASE, UserData,
+    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
+    SLOT_TABLES, StaticSampler, USER_DATA_SPACE, USER_GROUP_BASE, UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
@@ -813,6 +813,26 @@ fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
     }
 }
 
+/// Drops title-memory root slots (`t<SLOT_MEMORY>`, `u<SLOT_FAULTS>`) from a
+/// `no-rt` replacement's host interface when the replacement's compiled DXIL no
+/// longer binds them, avoiding pointless `memory_ready` shadow-memory checks.
+fn prune_unused_no_rt_memory(host: &mut HostShader, bindings: &[Binding]) {
+    let binds_slot = |kind: u32, slot: u8| {
+        bindings.iter().any(|b| {
+            b.kind == kind
+                && b.space == ROOT_CBV_SPACE
+                && u32::from(slot) >= b.lower
+                && u32::from(slot) <= b.upper
+        })
+    };
+    if !binds_slot(4, SLOT_MEMORY) {
+        host.root_srvs.retain(|&s| s != SLOT_MEMORY);
+    }
+    if !binds_slot(7, SLOT_FAULTS) {
+        host.root_uavs.retain(|&s| s != SLOT_FAULTS);
+    }
+}
+
 /// What the host declares for a stage translated as `host`, for the log.
 fn interface(host: &HostShader) -> String {
     let slots = |s: &[u8]| s.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
@@ -979,6 +999,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         }
         *host = with;
         host.dxil = file.bytes.clone();
+        prune_unused_no_rt_memory(host, &file.bindings);
         host.half_views.clear();
         host.half_accesses = 0;
         host.slot_views = host
@@ -1370,6 +1391,41 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+    }
+
+    #[test]
+    fn no_rt_pruning_drops_unused_memory_slots_without_shifting_user_data() {
+        use super::{Binding, prune_unused_no_rt_memory};
+        use larp_shader::HwStage;
+        use larp_shader::emit::{HostShader, ROOT_CBV_SPACE, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE, UserData};
+        use larp_shader::RootType;
+
+        let mut host = HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: vec![
+                UserData { index: 0, slot: 0, root: RootType::Table, dword: 0 },
+                UserData { index: 1, slot: 0, root: RootType::Other(USER_MEMORY_BASE), dword: 0 },
+            ],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: vec![252, 253, SLOT_MEMORY],
+            root_uavs: vec![SLOT_FAULTS, 254],
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        let bindings = [
+            Binding { kind: 4, space: ROOT_CBV_SPACE, lower: 252, upper: 253, structure: false },
+        ];
+        prune_unused_no_rt_memory(&mut host, &bindings);
+        assert_eq!(host.root_srvs, vec![252, 253]);
+        assert_eq!(host.root_uavs, vec![254]);
+        assert_eq!(host.user_data.len(), 2);
     }
 }
 

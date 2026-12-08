@@ -1500,11 +1500,51 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }
 
+static DISTINCT_KEYS: [AtomicU64; 2048] = [const { AtomicU64::new(0) }; 2048];
+static DISTINCT_COUNT: AtomicU64 = AtomicU64::new(0);
+static DISTINCT_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+
+fn note_distinct_refusal(kind: usize, bytes: u64) {
+    if !crate::hostmem::diag_mem() {
+        return;
+    }
+    let tag = ((bytes >> 12) << 2) | (u64::from(kind == REFUSED_ROOM) << 1) | 1;
+    let mut idx = (tag.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 53) as usize & 2047;
+    for _ in 0..16 {
+        let cur = DISTINCT_KEYS[idx].load(Relaxed);
+        if cur == tag {
+            return;
+        }
+        if cur == 0 {
+            if DISTINCT_KEYS[idx].compare_exchange(0, tag, Relaxed, Relaxed).is_ok() {
+                DISTINCT_COUNT.fetch_add(1, Relaxed);
+                return;
+            }
+            if DISTINCT_KEYS[idx].load(Relaxed) == tag {
+                return;
+            }
+        }
+        idx = (idx + 1) & 2047;
+    }
+    DISTINCT_OVERFLOW.fetch_add(1, Relaxed);
+}
+
+fn take_distinct_refusals() -> (u64, u64) {
+    if !crate::hostmem::diag_mem() {
+        return (0, 0);
+    }
+    for slot in &DISTINCT_KEYS {
+        slot.store(0, Relaxed);
+    }
+    (DISTINCT_COUNT.swap(0, Relaxed), DISTINCT_OVERFLOW.swap(0, Relaxed))
+}
+
 /// A hand-out of `bytes` refused for the reason `i` ([`REFUSED_BUDGET`] or
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
+    note_distinct_refusal(i, bytes);
 }
 
 /// The shortest time between two INFO lines of refused hand-outs.
@@ -1590,9 +1630,15 @@ fn refusals_line(
         |d| format!("in the last {} s", d.as_secs()),
     );
     let refusals = if r.budget == 1 { "refusal" } else { "refusals" };
+    let (distinct, overflow) = take_distinct_refusals();
+    let distinct_note = if crate::hostmem::diag_mem() {
+        format!(", distinct_sizes={distinct} repeated={} table_overflow={overflow}", r.budget.saturating_add(r.room).saturating_sub(distinct))
+    } else {
+        String::new()
+    };
     format!(
         "streamed memory: {} {refusals} of {:.1} MB in all for the title's budget and {} of {:.1} MB \
-         for room in the arena {since} (in use {:.1} MB of a {:.1} MB budget, {from}); while \
+         for room in the arena {since}{distinct_note} (in use {:.1} MB of a {:.1} MB budget, {from}); while \
          refused, the title may show lower-detail or missing streamed models and textures",
         r.budget,
         mb(r.budget_bytes),

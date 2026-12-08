@@ -1743,6 +1743,16 @@ pub(crate) fn reap_completed() {
     }
 }
 
+/// Snapshot of release-only retirement queue (count, queued bytes waiting on fence, reaper bytes).
+pub(crate) fn retired_release_stats() -> (usize, usize, usize) {
+    let (cnt, bytes) = {
+        let retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+        let b = retired.iter().fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
+        (retired.len(), b)
+    };
+    (cnt, bytes, REAPER_BYTES.load(Ordering::Relaxed))
+}
+
 /// For the memory line (`crate::shadow::memory_line`): the objects that
 /// wait for a submission to finish now ([`RETIRED`], [`RETIRED_RELEASE`],
 /// and any pre-[`STARTED`] [`SUBMIT_WINDOW`] items).

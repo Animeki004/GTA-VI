@@ -92,6 +92,17 @@ pub fn current() -> u64 {
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
 /// wait for it ended on.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static CADENCE_JUMPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static PREV_ORIGIN_TICK: AtomicU64 = AtomicU64::new(0);
+static CADENCE_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn cadence_stats() -> [u64; 3] {
+    [
+        CADENCE_JUMPS[0].load(Ordering::Relaxed),
+        CADENCE_JUMPS[1].load(Ordering::Relaxed),
+        CADENCE_JUMPS[2].load(Ordering::Relaxed),
+    ]
+}
 
 fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[(kind as usize).min(LAST.len() - 1)]
@@ -171,6 +182,18 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        let prev = PREV_ORIGIN_TICK.swap(tick, Ordering::Relaxed);
+        if prev != 0 {
+            let delta = tick.saturating_sub(prev);
+            if delta > 1 {
+                CADENCE_JUMPS[0].fetch_add(1, Ordering::Relaxed);
+                CADENCE_JUMPS[1].fetch_add(delta - 1, Ordering::Relaxed);
+                CADENCE_JUMPS[2].fetch_max(delta, Ordering::Relaxed);
+                if delta >= 4 && crate::hostmem::diag_mem() && CADENCE_LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+                    tracing::info!(frame, tick, delta_ticks = delta, "frame cadence jump");
+                }
+            }
+        }
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();

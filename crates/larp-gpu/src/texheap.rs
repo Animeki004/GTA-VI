@@ -183,14 +183,20 @@ pub(crate) fn try_texture(
     let cost = grow_cost.max(BLOCK);
     let mut reservation = crate::cardmem::reserve_grow(cost, false);
     if reservation.is_none() {
+        let heaps_before_reclaim = bytes_raw(allocator.0);
         crate::host::reap_completed();
         let reclaimed = crate::mips::reclaim_cold(cost);
         if reclaimed > 0 {
             crate::host::reap_completed();
         }
+        let heaps_after_reclaim = bytes_raw(allocator.0);
+        RECLAIM_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        RECLAIM_STATS[1].fetch_add(reclaimed, std::sync::atomic::Ordering::Relaxed);
+        RECLAIM_STATS[2].fetch_add(heaps_before_reclaim.saturating_sub(heaps_after_reclaim), std::sync::atomic::Ordering::Relaxed);
         if try_existing(&mut texture, &mut bytes, &mut how, &mut saved, &mut grow_cost).is_ok()
             && !texture.is_null()
         {
+            RECLAIM_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             record_placed(bytes, how, saved);
             return Ok(unsafe { ID3D12Resource::from_raw(texture.cast()) });
         }
@@ -199,6 +205,8 @@ pub(crate) fn try_texture(
     let (guard, past_target) = match reservation {
         Some(g) => (g, false),
         None if optional => {
+            OPT_REFUSED_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            OPT_REFUSED_STATS[1].fetch_add(cost, std::sync::atomic::Ordering::Relaxed);
             crate::cardmem::add(crate::cardmem::GROW_REFUSED, 1);
             return Err(TextureAllocError::BudgetRefused);
         }
@@ -236,7 +244,12 @@ pub(crate) fn try_texture(
     }
     let heaps_after = bytes_raw(allocator.0);
     let grown = heaps_after.saturating_sub(heaps_before);
-    guard.commit(if how & 2 != 0 { cost.max(grown) } else { grown });
+    let committed = if how & 2 != 0 { cost.max(grown) } else { grown };
+    if past_target {
+        REQ_GROW_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        REQ_GROW_STATS[1].fetch_add(committed, std::sync::atomic::Ordering::Relaxed);
+    }
+    guard.commit(committed);
     record_placed(bytes, how, saved);
     // SAFETY: a reference `CreatePlacedResource` gave us.
     Ok(unsafe { ID3D12Resource::from_raw(texture.cast()) })
@@ -285,4 +298,22 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+static REQ_GROW_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static OPT_REFUSED_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static RECLAIM_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+pub(crate) fn diag_snapshot() -> [u64; 8] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [
+        REQ_GROW_STATS[0].load(Relaxed),
+        REQ_GROW_STATS[1].load(Relaxed),
+        OPT_REFUSED_STATS[0].load(Relaxed),
+        OPT_REFUSED_STATS[1].load(Relaxed),
+        RECLAIM_STATS[0].load(Relaxed),
+        RECLAIM_STATS[1].load(Relaxed),
+        RECLAIM_STATS[2].load(Relaxed),
+        RECLAIM_STATS[3].load(Relaxed),
+    ]
 }

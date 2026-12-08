@@ -545,6 +545,8 @@ pub(crate) struct Hosted {
     /// The texture and its bytes on the card, once made; serialized single-creator
     /// retries on temporary budget deferral vs permanent failure.
     made: DeferredSlot<(ID3D12Resource, u64)>,
+    /// Title address / mip handle that created or owns this texture (`0` until attached).
+    resource_id: AtomicU64,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -612,7 +614,23 @@ static ALLOC_COOLDOWN_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static ALLOC_PERMANENT_FAIL: AtomicU64 = AtomicU64::new(0);
 static DEFERRED_LOGGED: AtomicU64 = AtomicU64::new(0);
 static RECOVERED_LOGGED: AtomicU64 = AtomicU64::new(0);
+static RETIRED_TEX_PENDING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static DEFERRED_LATES: Mutex<VecDeque<Arc<Late>>> = Mutex::new(VecDeque::new());
+
+pub(crate) fn diag_stats() -> [u64; 10] {
+    [
+        ALIVE[0].load(Relaxed),
+        ALIVE[1].load(Relaxed),
+        RETIRED_TEX_PENDING[0].load(Relaxed),
+        RETIRED_TEX_PENDING[1].load(Relaxed),
+        LINGERING.load(Relaxed),
+        ALLOC_DEFERRED.load(Relaxed),
+        ALLOC_RETRIED.load(Relaxed),
+        ALLOC_RETRY_SUCCEEDED.load(Relaxed),
+        ALLOC_COOLDOWN_SKIPPED.load(Relaxed),
+        ALLOC_PERMANENT_FAIL.load(Relaxed),
+    ]
+}
 
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy, Debug)]
@@ -636,6 +654,7 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: DeferredSlot::new(),
+            resource_id: AtomicU64::new(0),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -664,6 +683,11 @@ impl Hosted {
         hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
         hosted.required = true;
         Some(Arc::new(hosted))
+    }
+
+    /// Attaches title address or texinfo identifier for targeted diagnostic logging.
+    pub(crate) fn set_resource_id(&self, id: u64) {
+        self.resource_id.store(id, Relaxed);
     }
 
     /// The state each drain leaves it in ([`Hosted::rest`]).
@@ -743,6 +767,11 @@ impl Hosted {
                     ALLOC_RETRY_SUCCEEDED.fetch_add(1, Relaxed);
                     if RECOVERED_LOGGED.fetch_add(1, Relaxed) < 24 {
                         tracing::info!(
+                            resource_id = format_args!("{:#x}", self.resource_id.load(Relaxed)),
+                            frame = now_frame,
+                            sent = self.sent.load(Relaxed),
+                            finished = crate::host::finished(),
+                            ready = self.ready(),
                             width = self.desc.Width,
                             height = self.desc.Height,
                             mips = self.desc.MipLevels,
@@ -761,6 +790,8 @@ impl Hosted {
                 ALLOC_DEFERRED.fetch_add(1, Relaxed);
                 if DEFERRED_LOGGED.fetch_add(1, Relaxed) < 24 {
                     tracing::info!(
+                        resource_id = format_args!("{:#x}", self.resource_id.load(Relaxed)),
+                        frame = now_frame,
                         width = self.desc.Width,
                         height = self.desc.Height,
                         mips = self.desc.MipLevels,
@@ -871,8 +902,17 @@ impl Drop for Hosted {
         if bytes > 0 {
             crate::cardmem::note_recovery();
         }
+        struct RetiredTexture(#[allow(dead_code)] ID3D12Resource, u64);
+        impl Drop for RetiredTexture {
+            fn drop(&mut self) {
+                RETIRED_TEX_PENDING[0].fetch_sub(1, Relaxed);
+                RETIRED_TEX_PENDING[1].fetch_sub(self.1, Relaxed);
+            }
+        }
+        RETIRED_TEX_PENDING[0].fetch_add(1, Relaxed);
+        RETIRED_TEX_PENDING[1].fetch_add(bytes, Relaxed);
         // A running submission may still read it.
-        crate::host::retire(texture);
+        crate::host::retire(RetiredTexture(texture, bytes));
     }
 }
 
@@ -1598,7 +1638,10 @@ pub(crate) fn placed(view: &View) {
         Some(h) => h,
         // (Described here; made by the first that needs it, [`Hosted`].)
         None => match Hosted::make(&shape, kind) {
-            Some(h) => Arc::new(h),
+            Some(h) => {
+                h.resource_id.store(address, Relaxed);
+                Arc::new(h)
+            }
             None => {
                 add(REFUSED, 1);
                 with_registry(|r| r.unplace(address));

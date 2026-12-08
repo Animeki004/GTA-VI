@@ -936,7 +936,7 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && !super::manifest::dirty() && WRITTEN.load(Relaxed) == written {
         return;
     }
     LAST.store(now, Relaxed);

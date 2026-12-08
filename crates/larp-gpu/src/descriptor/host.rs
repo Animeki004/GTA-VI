@@ -173,6 +173,15 @@ pub(crate) fn is_texture_view(view: &View) -> bool {
 /// ([`buffer_view_ok`]), since the start.
 pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Null descriptor counts for release/diagnostic correlation (`NoEntry`, `Other`,
+/// `NoMemory`, `Creation`, `TextureRefused`, `FitsFailed`, `BufSrvRefused`, `BufUavRefused`, `NotFilled`).
+static NULL_DIAG: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+static NULL_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn diag_null_stats() -> [u64; 8] {
+    std::array::from_fn(|i| NULL_DIAG[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Whether the host device is gone, and why (the first time it is asked
 /// after that): for passes that make many views, to name the one that did
 /// it.
@@ -2487,6 +2496,19 @@ fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
 /// named as `crate::nullviews` names it). Told at each doubling of the
 /// distinct views of a kind.
 fn left_null(_why: u8, _unordered: bool, _address: u64, _len: u64, _element: u64, _first: u64) {
+    NULL_DIAG[if _unordered { 6 } else { 5 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if crate::hostmem::diag_mem() && NULL_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+        tracing::info!(
+            frame = crate::frame::current(),
+            why = _why,
+            unordered = _unordered,
+            address = format_args!("{_address:#x}"),
+            len = _len,
+            element = _element,
+            first = _first,
+            "diag null buffer view"
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         type Seen = std::collections::BTreeMap<(u8, bool, u64), std::collections::HashSet<(u64, u64)>>;
@@ -3631,9 +3653,16 @@ fn make_event_found(
     let host = host()?;
     let (hosted, words) = match found {
         Ok(found) => found,
-        Err(_miss) => {
+        Err(miss) => {
+            let bucket = match miss {
+                crate::texevents::Miss::NoEntry => 0,
+                crate::texevents::Miss::Other => 1,
+                crate::texevents::Miss::NoMemory => 2,
+                crate::texevents::Miss::Creation => 3,
+            };
+            NULL_DIAG[bucket].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            crate::nullviews::made(match _miss {
+            crate::nullviews::made(match miss {
                 crate::texevents::Miss::NoEntry => crate::nullviews::NO_ENTRY,
                 crate::texevents::Miss::Other => crate::nullviews::OTHER_DESC,
                 crate::texevents::Miss::NoMemory => crate::nullviews::NO_MEMORY,
@@ -3645,15 +3674,20 @@ fn make_event_found(
     // (Made here if neither the texture thread nor a drain needed it yet;
     // none: the host had no memory for it.)
     let Some(texture) = hosted.texture(crate::texevents::Maker::Slot) else {
+        NULL_DIAG[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
     };
     let mut desc = srv_desc(&words);
     if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+        NULL_DIAG[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
+    }
+    if !hosted.ready() {
+        NULL_DIAG[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
