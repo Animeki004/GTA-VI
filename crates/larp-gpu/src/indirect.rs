@@ -156,18 +156,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
-        // Mesh dispatches: the console's are one-dimensional.
+        // Mesh dispatches: the console's are one-dimensional (e.g. (1593, 0, 0)
+        // for terrain/sand tessellation; Y and Z are zero/unused). Unfilled
+        // slots carry values above 65,535. Normalize valid X > 0 to (X, 1, 1)
+        // so PC D3D12 DispatchMesh executes all X groups instead of 0.
         uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         orig = g;
-        // A record over the most a dispatch runs is a slot the title has
-        // not filled (all ones): empty, and not counted as asked either.
-        // As 65,535 groups, its meshlets would read through the garbage
-        // beside it, past every buffer.
-        if (g.x > 65535u) {
+        if (g.x > 65535u || g.x == 0u) {
             g = uint3(0, 0, 0);
+        } else {
+            asked = g.x;
+            g = uint3(g.x, 1u, 1u);
         }
-        asked = g.x;
-        g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -466,6 +466,26 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     let bytes = u64::from(SPLIT) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+}
+
+/// Normalizes and bounds a console 1D indirect mesh dispatch (`kind == 10`)
+/// into `list`'s scratch buffer so `(X, 0, 0)` runs as `(X, 1, 1)` on D3D12
+/// and unfilled `> 65,535` slots are zeroed.
+pub(crate) fn bound_mesh(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    stride: u32,
+    records: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (10, stride, records);
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    if bytes == 0 {
+        return None;
+    }
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.
@@ -927,11 +947,13 @@ mod clamp_shader_tests {
             *split_src_p.add(2) = 1;
         }
 
-        // 3. Test mesh indirect (rkind = 10) with 3 records: 2 valid (10, 50) + 1 invalid (0xFFFF_FFFF).
+        // 3. Test mesh indirect (rkind = 10) with 6 records:
+        //    valid (10, 1, 1), valid (50, 1, 1), 1D (1593, 0, 0), 1D (276, 0, 0),
+        //    empty (0, 0, 0), and invalid sentinel (u32::MAX, 0, 0).
         let (mesh_src, mesh_src_p) = make_shared(256);
         let (mesh_dst, mesh_dst_p) = make_shared(256);
         let (mesh_budget, mesh_budget_p) = make_shared(256);
-        // SAFETY: writing 9 dwords into 256-byte buffer.
+        // SAFETY: writing 18 dwords into 256-byte buffer.
         unsafe {
             *mesh_src_p.add(0) = 10;
             *mesh_src_p.add(1) = 1;
@@ -939,9 +961,18 @@ mod clamp_shader_tests {
             *mesh_src_p.add(3) = 50;
             *mesh_src_p.add(4) = 1;
             *mesh_src_p.add(5) = 1;
-            *mesh_src_p.add(6) = u32::MAX;
-            *mesh_src_p.add(7) = 1;
-            *mesh_src_p.add(8) = 1;
+            *mesh_src_p.add(6) = 1593;
+            *mesh_src_p.add(7) = 0;
+            *mesh_src_p.add(8) = 0;
+            *mesh_src_p.add(9) = 276;
+            *mesh_src_p.add(10) = 0;
+            *mesh_src_p.add(11) = 0;
+            *mesh_src_p.add(12) = 0;
+            *mesh_src_p.add(13) = 0;
+            *mesh_src_p.add(14) = 0;
+            *mesh_src_p.add(15) = u32::MAX;
+            *mesh_src_p.add(16) = 0;
+            *mesh_src_p.add(17) = 0;
         }
 
         // 4. Upper-bound saturation stress test: 64 active draw records each at the
@@ -1014,7 +1045,7 @@ mod clamp_shader_tests {
                 mesh_budget.GetGPUVirtualAddress(),
                 (&mesh_src, 0),
                 None,
-                (10, 12, 3),
+                (10, 12, 6),
                 0,
             ));
             assert!(record_clamp_at(
@@ -1063,15 +1094,18 @@ mod clamp_shader_tests {
             assert_eq!(*split_budget_p.add(5), 0);
             assert_eq!(*split_budget_p.add(6), 1);
 
-            // Verify Case 3 (mesh: 10 + 50 valid, u32::MAX clamped to 0).
+            // Verify Case 3 (mesh: (10,1,1), (50,1,1), (1593,0,0)->(1593,1,1), (276,0,0)->(276,1,1), (0,0,0)->(0,0,0), u32::MAX->0).
             assert_eq!((*mesh_dst_p.add(0), *mesh_dst_p.add(1), *mesh_dst_p.add(2)), (10, 1, 1));
             assert_eq!((*mesh_dst_p.add(3), *mesh_dst_p.add(4), *mesh_dst_p.add(5)), (50, 1, 1));
-            assert_eq!((*mesh_dst_p.add(6), *mesh_dst_p.add(7), *mesh_dst_p.add(8)), (0, 0, 0));
-            assert_eq!(*mesh_budget_p.add(0), 60 * 128);
-            assert_eq!(*mesh_budget_p.add(1), 50, "largest_asked = 50");
-            assert_eq!(*mesh_budget_p.add(2), 60, "all_asked = 10 + 50");
-            assert_eq!(*mesh_budget_p.add(5), 1, "1 mesh sentinel record changed");
-            assert_eq!(*mesh_budget_p.add(6), 3, "all 3 mesh records counted");
+            assert_eq!((*mesh_dst_p.add(6), *mesh_dst_p.add(7), *mesh_dst_p.add(8)), (1593, 1, 1));
+            assert_eq!((*mesh_dst_p.add(9), *mesh_dst_p.add(10), *mesh_dst_p.add(11)), (276, 1, 1));
+            assert_eq!((*mesh_dst_p.add(12), *mesh_dst_p.add(13), *mesh_dst_p.add(14)), (0, 0, 0));
+            assert_eq!((*mesh_dst_p.add(15), *mesh_dst_p.add(16), *mesh_dst_p.add(17)), (0, 0, 0));
+            assert_eq!(*mesh_budget_p.add(0), (10 + 50 + 1593 + 276) * 128);
+            assert_eq!(*mesh_budget_p.add(1), 1593, "largest_asked = 1593");
+            assert_eq!(*mesh_budget_p.add(2), 10 + 50 + 1593 + 276, "all_asked = 1929");
+            assert_eq!(*mesh_budget_p.add(5), 3, "2 normalized 1D mesh records + 1 sentinel changed");
+            assert_eq!(*mesh_budget_p.add(6), 6, "all 6 mesh records counted");
 
             // Verify Case 4 (64 * 2^26 upper-bound saturation stress test: only records 0 and 1 fit).
             for i in 0..64usize {

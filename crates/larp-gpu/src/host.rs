@@ -3672,6 +3672,17 @@ static BUDGET_SPENT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 /// 6, taken as [`MESH_GROUPS`] is): those whose counts it changed, and
 /// all.
 static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static DIAG_CLAMP_NOTES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Cumulative indirect clamp statistics for `LARP_LOG_DIAG_MEM=1`:
+/// `[changed_records, total_records, budget_exhausted_runs]`.
+pub(crate) fn diag_clamp_stats() -> [u64; 3] {
+    [
+        DIAG_CLAMP_NOTES[0].load(Ordering::Relaxed),
+        DIAG_CLAMP_NOTES[1].load(Ordering::Relaxed),
+        DIAG_CLAMP_NOTES[2].load(Ordering::Relaxed),
+    ]
+}
 
 /// `LARP_GPU_TIMING`: whether the timing run is on. In every build a
 /// queue's submissions then wait for the card one by one ([`late`] is off).
@@ -12564,9 +12575,12 @@ impl HostList {
                 BUDGET_SPENT[0].fetch_max(spent, Ordering::Relaxed);
                 if spent >= 1 << 27 {
                     BUDGET_SPENT[1].fetch_add(1, Ordering::Relaxed);
+                    DIAG_CLAMP_NOTES[2].fetch_add(1, Ordering::Relaxed);
                 }
                 for (k, note) in CLAMP_NOTES.iter().enumerate() {
-                    note.fetch_add(u64::from(words.add(5 + k).read_volatile()), Ordering::Relaxed);
+                    let v = u64::from(words.add(5 + k).read_volatile());
+                    note.fetch_add(v, Ordering::Relaxed);
+                    DIAG_CLAMP_NOTES[k].fetch_add(v, Ordering::Relaxed);
                 }
                 // Words 7 and 8: the check of records executed as made
                 // (`crate::indirect::record_check`).

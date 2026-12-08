@@ -484,16 +484,23 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, diag_info: bool) {
         let (rel_cnt, rel_bytes, reaper_bytes) = crate::host::retired_release_stats();
         let cad = crate::frame::cadence_stats();
         let nr = crate::descriptor::host::diag_null_stats();
+        let cp = crate::shadow::diag_copy_stats();
+        let sl = crate::ownedslab::stats();
+        let cl = crate::host::diag_clamp_stats();
         tracing::info!(
             "diag mem detail: texheap req_grow={} ({} MB) opt_refused={} ({} MB) reclaim_calls={} reclaimed_pieces={} MB heaps_freed={} MB reclaim_retry_ok={}; \
              texevents alive={} ({} MB) pending_tex_retire={} ({} MB) lingering={} deferred={} retried={} retry_ok={} cooldown_skip={} perm_fail={}; \
+             copies owned={} MB uploaded={} MB (pc={} MB) card={} MB before={} MB slab={}/{} MB; \
              host retire waiting={} release_queue={} ({} MB) reaper={} MB; \
              null_views no_entry={} other={} creation={} deferred_or_refused={} fits_failed={} buf_srv={} buf_uav={} not_filled={}; \
+             indirect_clamp total={} changed={} budget_full={}; \
              frame cadence jumps={} extra_ticks={} max_delta={}",
             th[0], mb(th[1]), th[2], mb(th[3]), th[4], mb(th[5]), mb(th[6]), th[7],
             te[0], mb(te[1]), te[2], mb(te[3]), te[4], te[5], te[6], te[7], te[8], te[9],
+            mb(cp[0]), mb(cp[1]), mb(cp[2]), mb(cp[3]), mb(cp[4]), mb(sl[0]), mb(sl[1]),
             crate::host::retired_waiting(), rel_cnt, rel_bytes >> 20, reaper_bytes >> 20,
             nr[0], nr[1], nr[2], nr[3], nr[4], nr[5], nr[6], nr[7],
+            cl[1], cl[0], cl[2],
             cad[0], cad[1], cad[2],
         );
     } else {

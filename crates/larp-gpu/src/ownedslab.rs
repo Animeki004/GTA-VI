@@ -90,14 +90,22 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
     (end <= HEAP).then_some((at, end))
 }
 
+/// Live copied bytes and total 16 MiB slab bytes currently kept in `Pool::Copies`.
+pub(crate) fn stats() -> [u64; 2] {
+    [COUNTS.live.load(Relaxed), COUNTS.kept.load(Relaxed)]
+}
+
 /// Whether one more heap may be made for a copy of `size` bytes, with
 /// `live` bytes of copies alive and `kept` bytes of heaps kept.
 fn may_grow(live: u64, kept: u64, size: u64) -> bool {
-    kept.saturating_add(HEAP)
-        <= live
-            .saturating_add(size)
-            .saturating_mul(2)
-            .saturating_add(SLACK)
+    let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+    let next_live = live.saturating_add(size);
+    let cap = if vram_tight {
+        next_live.saturating_add(next_live / 4)
+    } else {
+        next_live.saturating_mul(2).saturating_add(SLACK)
+    };
+    kept.saturating_add(HEAP) <= cap
 }
 
 /// The heap placed in now, and its next free offset.

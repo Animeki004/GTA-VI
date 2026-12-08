@@ -6800,9 +6800,22 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            let mesh_clamped = if parts.is_none() && kind == MESH && max > 0 {
+                crate::indirect::bound_mesh(
+                    list,
+                    (&args.buffer, offset),
+                    counter.as_ref().map(|(s, p)| (&s.buffer, s.offset(*p))),
+                    stride,
+                    max,
+                )
+            } else {
+                None
+            };
+            let unclamped = parts.is_none() && mesh_clamped.is_none();
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
+            } else if let Some(m) = mesh_clamped {
+                Some(m)
             } else {
                 Some((args.buffer.clone(), offset))
             };
